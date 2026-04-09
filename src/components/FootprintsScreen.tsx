@@ -1,0 +1,445 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  FlatList,
+  Image,
+  Modal,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import * as ImagePicker from 'expo-image-picker';
+import { supabase } from '../lib/supabase';
+import {
+  addComment,
+  createPostWithImages,
+  loadEnrichedPosts,
+  toggleLike,
+  type EnrichedPost,
+} from '../lib/footprintsApi';
+
+const C = {
+  bg: '#FFF1F5',
+  card: '#FFFFFF',
+  primary: '#DB2777',
+  text: '#1C1917',
+  muted: '#8B6B78',
+  border: '#FBCFE8',
+  inputBg: '#FFF5F9',
+};
+
+type Props = {
+  userId: string;
+  onBack: () => void;
+};
+
+function formatTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  } catch {
+    return iso;
+  }
+}
+
+export function FootprintsScreen({ userId, onBack }: Props) {
+  const [tab, setTab] = useState<'feed' | 'mine'>('feed');
+  const [posts, setPosts] = useState<EnrichedPost[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeBody, setComposeBody] = useState('');
+  const [composeUris, setComposeUris] = useState<string[]>([]);
+  const [publishing, setPublishing] = useState(false);
+  const [commentText, setCommentText] = useState<Record<string, string>>({});
+
+  const load = useCallback(async () => {
+    const { posts: list, error } = await loadEnrichedPosts(supabase, userId, tab === 'feed' ? 'feed' : 'mine');
+    if (error) {
+      Alert.alert('加载失败', (error as Error).message || String(error));
+      setPosts([]);
+    } else {
+      setPosts(list);
+    }
+  }, [userId, tab]);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      setRefreshing(true);
+      await load();
+      if (alive) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [load]);
+
+  const onRefresh = useCallback(async () => {
+    setRefreshing(true);
+    await load();
+    setRefreshing(false);
+  }, [load]);
+
+  async function onToggleLike(post: EnrichedPost) {
+    const { error } = await toggleLike(supabase, post.id, userId, post.likedByMe);
+    if (error) {
+      Alert.alert('操作失败', error.message || String(error));
+      return;
+    }
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === post.id
+          ? {
+              ...p,
+              likedByMe: !p.likedByMe,
+              likeCount: p.likedByMe ? p.likeCount - 1 : p.likeCount + 1,
+            }
+          : p,
+      ),
+    );
+  }
+
+  async function onSendComment(postId: string) {
+    const t = (commentText[postId] || '').trim();
+    if (!t) return;
+    const { error } = await addComment(supabase, postId, userId, t);
+    if (error) {
+      Alert.alert('评论失败', error.message || String(error));
+      return;
+    }
+    setCommentText((m) => ({ ...m, [postId]: '' }));
+    await load();
+  }
+
+  async function pickImages() {
+    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (status !== 'granted') {
+      Alert.alert('需要相册权限', '请在系统设置中允许访问相册。');
+      return;
+    }
+    const left = 9 - composeUris.length;
+    if (left <= 0) return;
+    const r = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ImagePicker.MediaTypeOptions.Images,
+      allowsMultipleSelection: Platform.OS !== 'web',
+      selectionLimit: left,
+      quality: 0.85,
+    });
+    if (r.canceled || !r.assets?.length) return;
+    const next = [...composeUris, ...r.assets.map((a) => a.uri)].slice(0, 9);
+    setComposeUris(next);
+  }
+
+  async function publish() {
+    setPublishing(true);
+    try {
+      const { error } = await createPostWithImages(supabase, userId, composeBody, composeUris);
+      if (error) {
+        Alert.alert('发布失败', error.message || String(error));
+        return;
+      }
+      setComposeOpen(false);
+      setComposeBody('');
+      setComposeUris([]);
+    await load();
+    Alert.alert('已发布', '你的足迹已上线。');
+    } finally {
+      setPublishing(false);
+    }
+  }
+
+  function renderPost({ item }: { item: EnrichedPost }) {
+    const name = item.author_name || item.author_id.slice(0, 6);
+    const draft = commentText[item.id] ?? '';
+
+    return (
+      <View style={styles.postCard}>
+        <View style={styles.postHead}>
+          <View style={styles.avatar}>
+            <Text style={styles.avatarText}>{name.slice(0, 1).toUpperCase()}</Text>
+          </View>
+          <View style={styles.postHeadText}>
+            <Text style={styles.authorName}>{name}</Text>
+            <Text style={styles.timeText}>{formatTime(item.created_at)}</Text>
+          </View>
+        </View>
+        {item.body ? <Text style={styles.postBody}>{item.body}</Text> : null}
+        {item.imageUrls.length > 0 ? (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.imgRow}>
+            {item.imageUrls.map((uri) => (
+              <Image key={uri} source={{ uri }} style={styles.postImg} resizeMode="cover" />
+            ))}
+          </ScrollView>
+        ) : null}
+        <View style={styles.actionRow}>
+          <Pressable
+            onPress={() => onToggleLike(item)}
+            style={({ pressed }) => [styles.likeBtn, pressed && styles.pressed]}
+          >
+            <Text style={styles.likeIcon}>{item.likedByMe ? '♥' : '♡'}</Text>
+            <Text style={[styles.likeCount, styles.likeCountPad]}>{item.likeCount}</Text>
+          </Pressable>
+        </View>
+        {item.comments.length > 0 ? (
+          <View style={styles.commentBlock}>
+            {item.comments.map((c) => (
+              <Text key={c.id} style={styles.commentLine}>
+                <Text style={styles.commentAuthor}>{c.author_name || '用户'}：</Text>
+                {c.body}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+        <View style={styles.commentInputRow}>
+          <TextInput
+            style={styles.commentInput}
+            placeholder="写一条评论…"
+            placeholderTextColor={C.muted}
+            value={draft}
+            onChangeText={(t) => setCommentText((m) => ({ ...m, [item.id]: t }))}
+          />
+          <Pressable onPress={() => onSendComment(item.id)} style={styles.sendCommentBtn}>
+            <Text style={styles.sendCommentText}>发送</Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.root}>
+      <View style={styles.topBar}>
+        <Pressable onPress={onBack} style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}>
+          <Text style={styles.backText}>‹ 返回</Text>
+        </Pressable>
+        <Text style={styles.topTitle}>足迹</Text>
+        <Pressable onPress={() => setComposeOpen(true)} style={({ pressed }) => [styles.composeFab, pressed && styles.pressed]}>
+          <Text style={styles.composeFabText}>发布</Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.segment}>
+        <Pressable
+          onPress={() => setTab('feed')}
+          style={[styles.segItem, tab === 'feed' && styles.segItemOn]}
+        >
+          <Text style={[styles.segText, tab === 'feed' && styles.segTextOn]}>动态</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => setTab('mine')}
+          style={[styles.segItem, tab === 'mine' && styles.segItemOn]}
+        >
+          <Text style={[styles.segText, tab === 'mine' && styles.segTextOn]}>我的主页</Text>
+        </Pressable>
+      </View>
+      <Text style={styles.hint}>登录用户均可浏览与互动（方案 A：全站可见）</Text>
+
+      {loading ? (
+        <View style={styles.center}>
+          <ActivityIndicator size="large" color={C.primary} />
+        </View>
+      ) : (
+        <FlatList
+          data={posts}
+          keyExtractor={(p) => p.id}
+          renderItem={renderPost}
+          contentContainerStyle={styles.listContent}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={C.primary} />}
+          ListEmptyComponent={
+            <Text style={styles.empty}>还没有动态，点右上角「发布」记录一条吧。</Text>
+          }
+        />
+      )}
+
+      <Modal visible={composeOpen} animationType="slide" transparent onRequestClose={() => setComposeOpen(false)}>
+        <View style={styles.modalRoot}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>发布足迹</Text>
+              <Pressable onPress={() => setComposeOpen(false)} hitSlop={12}>
+                <Text style={styles.modalClose}>✕</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.modalSub}>文字与图片至少填一项 · 最多 9 张图</Text>
+            <TextInput
+              style={styles.composeInput}
+              placeholder="今天去了哪里？想记录什么？"
+              placeholderTextColor={C.muted}
+              multiline
+              value={composeBody}
+              onChangeText={setComposeBody}
+            />
+            <ScrollView horizontal style={styles.thumbRow}>
+              {composeUris.map((uri) => (
+                <Image key={uri} source={{ uri }} style={styles.thumb} />
+              ))}
+            </ScrollView>
+            <Pressable onPress={pickImages} style={styles.addImgBtn}>
+              <Text style={styles.addImgText}>＋ 添加图片</Text>
+            </Pressable>
+            <Pressable
+              onPress={publish}
+              disabled={publishing}
+              style={({ pressed }) => [styles.publishBtn, (pressed || publishing) && styles.pressed]}
+            >
+              {publishing ? (
+                <ActivityIndicator color="#fff" />
+              ) : (
+                <Text style={styles.publishBtnText}>发布</Text>
+              )}
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    backgroundColor: C.bg,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+  },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  backBtn: { paddingVertical: 6, paddingRight: 8 },
+  backText: { fontSize: 16, fontWeight: '600', color: C.primary },
+  topTitle: { fontSize: 18, fontWeight: '700', color: C.text },
+  composeFab: {
+    backgroundColor: C.primary,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 12,
+  },
+  composeFabText: { color: '#fff', fontWeight: '700', fontSize: 14 },
+  segment: {
+    flexDirection: 'row',
+    backgroundColor: C.inputBg,
+    borderRadius: 14,
+    padding: 4,
+    marginBottom: 8,
+  },
+  segItem: { flex: 1, paddingVertical: 10, borderRadius: 11, alignItems: 'center' },
+  segItemOn: { backgroundColor: C.card },
+  segText: { fontSize: 15, fontWeight: '600', color: C.muted },
+  segTextOn: { color: C.primary },
+  hint: { fontSize: 12, color: C.muted, marginBottom: 10 },
+  center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  listContent: { paddingBottom: 32 },
+  empty: { textAlign: 'center', color: C.muted, marginTop: 40, paddingHorizontal: 20, lineHeight: 22 },
+  postCard: {
+    backgroundColor: C.card,
+    borderRadius: 16,
+    padding: 14,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: C.border,
+  },
+  postHead: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
+  avatar: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: '#FBCFE8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  avatarText: { fontSize: 16, fontWeight: '700', color: C.primary },
+  postHeadText: { marginLeft: 10, flex: 1 },
+  authorName: { fontSize: 16, fontWeight: '700', color: C.text },
+  timeText: { fontSize: 12, color: C.muted, marginTop: 2 },
+  postBody: { fontSize: 15, lineHeight: 22, color: C.text, marginBottom: 8 },
+  imgRow: { marginBottom: 8, maxHeight: 160 },
+  postImg: { width: 140, height: 140, borderRadius: 10, marginRight: 8, backgroundColor: C.inputBg },
+  actionRow: { flexDirection: 'row', marginBottom: 8 },
+  likeBtn: { flexDirection: 'row', alignItems: 'center' },
+  likeIcon: { fontSize: 18, color: C.primary },
+  likeCount: { fontSize: 14, color: C.muted, fontWeight: '600' },
+  likeCountPad: { marginLeft: 6 },
+  commentBlock: {
+    backgroundColor: C.inputBg,
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 8,
+  },
+  commentLine: { fontSize: 14, color: C.text, lineHeight: 20, marginBottom: 4 },
+  commentAuthor: { fontWeight: '600', color: C.primary },
+  commentInputRow: { flexDirection: 'row', alignItems: 'center' },
+  commentInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: C.border,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: Platform.OS === 'ios' ? 10 : 6,
+    fontSize: 14,
+    color: C.text,
+    backgroundColor: '#fff',
+  },
+  sendCommentBtn: { paddingVertical: 8, paddingHorizontal: 10, marginLeft: 8 },
+  sendCommentText: { color: C.primary, fontWeight: '700', fontSize: 14 },
+  pressed: { opacity: 0.88 },
+  modalRoot: {
+    flex: 1,
+    backgroundColor: 'rgba(15,23,42,0.35)',
+    justifyContent: 'flex-end',
+  },
+  modalCard: {
+    backgroundColor: C.card,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    padding: 20,
+    paddingBottom: Platform.OS === 'ios' ? 36 : 24,
+    maxHeight: '92%',
+  },
+  modalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
+  modalTitle: { fontSize: 18, fontWeight: '700', color: C.text },
+  modalClose: { fontSize: 20, color: C.muted },
+  modalSub: { fontSize: 12, color: C.muted, marginBottom: 12 },
+  composeInput: {
+    minHeight: 100,
+    borderWidth: 1,
+    borderColor: C.border,
+    borderRadius: 12,
+    padding: 12,
+    fontSize: 15,
+    textAlignVertical: 'top',
+    color: C.text,
+    marginBottom: 10,
+  },
+  thumbRow: { maxHeight: 88, marginBottom: 10 },
+  thumb: { width: 80, height: 80, borderRadius: 8, marginRight: 8 },
+  addImgBtn: {
+    alignSelf: 'flex-start',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: C.border,
+    marginBottom: 14,
+  },
+  addImgText: { color: C.primary, fontWeight: '600' },
+  publishBtn: {
+    backgroundColor: C.primary,
+    borderRadius: 14,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  publishBtnText: { color: '#fff', fontWeight: '700', fontSize: 16 },
+});

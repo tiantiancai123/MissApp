@@ -1,0 +1,192 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+
+export const POST_IMAGES_BUCKET = 'post-images';
+
+export type EnrichedPost = {
+  id: string;
+  author_id: string;
+  author_name: string | null;
+  body: string;
+  created_at: string;
+  imageUrls: string[];
+  likeCount: number;
+  likedByMe: boolean;
+  comments: {
+    id: string;
+    user_id: string;
+    author_name: string | null;
+    body: string;
+    created_at: string;
+  }[];
+};
+
+function publicUrl(supabase: SupabaseClient, storagePath: string): string {
+  const { data } = supabase.storage.from(POST_IMAGES_BUCKET).getPublicUrl(storagePath);
+  return data.publicUrl;
+}
+
+function profileMap(rows: { id: string; user_name: string | null }[] | null): Record<string, string | null> {
+  const m: Record<string, string | null> = {};
+  for (const r of rows || []) m[r.id] = r.user_name;
+  return m;
+}
+
+export async function loadEnrichedPosts(
+  supabase: SupabaseClient,
+  currentUserId: string,
+  mode: 'feed' | 'mine',
+): Promise<{ posts: EnrichedPost[]; error: Error | null }> {
+  let q = supabase.from('posts').select('id, author_id, body, created_at').order('created_at', { ascending: false }).limit(80);
+  if (mode === 'mine') q = q.eq('author_id', currentUserId);
+  const { data: posts, error: pe } = await q;
+  if (pe) return { posts: [], error: pe };
+  if (!posts?.length) return { posts: [], error: null };
+
+  const postIds = posts.map((p) => p.id);
+  const authorIds = [...new Set(posts.map((p) => p.author_id))];
+
+  const [imgRes, likesRes, commentsRes, profRes] = await Promise.all([
+    supabase.from('post_images').select('post_id, storage_path, sort_order').in('post_id', postIds),
+    supabase.from('post_likes').select('post_id, user_id').in('post_id', postIds),
+    supabase.from('post_comments').select('id, post_id, user_id, body, created_at').in('post_id', postIds).order('created_at', { ascending: true }),
+    supabase.from('profiles').select('id, user_name').in('id', authorIds),
+  ]);
+
+  if (imgRes.error) return { posts: [], error: imgRes.error };
+  if (likesRes.error) return { posts: [], error: likesRes.error };
+  if (commentsRes.error) return { posts: [], error: commentsRes.error };
+  if (profRes.error) return { posts: [], error: profRes.error };
+
+  const authors = profileMap(profRes.data);
+  const commentUserIds = [...new Set((commentsRes.data || []).map((c) => c.user_id))];
+  let commentProfiles: Record<string, string | null> = {};
+  if (commentUserIds.length) {
+    const { data: cp, error: cperr } = await supabase.from('profiles').select('id, user_name').in('id', commentUserIds);
+    if (cperr) return { posts: [], error: cperr };
+    commentProfiles = profileMap(cp);
+  }
+
+  const imagesByPost = new Map<string, { storage_path: string; sort_order: number }[]>();
+  for (const row of imgRes.data || []) {
+    const list = imagesByPost.get(row.post_id) || [];
+    list.push({ storage_path: row.storage_path, sort_order: row.sort_order });
+    imagesByPost.set(row.post_id, list);
+  }
+  for (const [, list] of imagesByPost) list.sort((a, b) => a.sort_order - b.sort_order);
+
+  const likesByPost = new Map<string, string[]>();
+  for (const row of likesRes.data || []) {
+    const list = likesByPost.get(row.post_id) || [];
+    list.push(row.user_id);
+    likesByPost.set(row.post_id, list);
+  }
+
+  const commentsByPost = new Map<string, EnrichedPost['comments']>();
+  for (const row of commentsRes.data || []) {
+    const list = commentsByPost.get(row.post_id) || [];
+    list.push({
+      id: row.id,
+      user_id: row.user_id,
+      author_name: commentProfiles[row.user_id] ?? null,
+      body: row.body,
+      created_at: row.created_at,
+    });
+    commentsByPost.set(row.post_id, list);
+  }
+
+  const enriched: EnrichedPost[] = posts.map((p) => {
+    const imgs = imagesByPost.get(p.id) || [];
+    const likes = likesByPost.get(p.id) || [];
+    return {
+      id: p.id,
+      author_id: p.author_id,
+      author_name: authors[p.author_id] ?? null,
+      body: p.body,
+      created_at: p.created_at,
+      imageUrls: imgs.map((i) => publicUrl(supabase, i.storage_path)),
+      likeCount: likes.length,
+      likedByMe: likes.includes(currentUserId),
+      comments: commentsByPost.get(p.id) || [],
+    };
+  });
+
+  return { posts: enriched, error: null };
+}
+
+export async function toggleLike(
+  supabase: SupabaseClient,
+  postId: string,
+  userId: string,
+  currentlyLiked: boolean,
+): Promise<{ error: Error | null }> {
+  if (currentlyLiked) {
+    const { error } = await supabase.from('post_likes').delete().eq('post_id', postId).eq('user_id', userId);
+    return { error: error as Error | null };
+  }
+  const { error } = await supabase.from('post_likes').insert({ post_id: postId, user_id: userId });
+  return { error: error as Error | null };
+}
+
+export async function addComment(
+  supabase: SupabaseClient,
+  postId: string,
+  userId: string,
+  body: string,
+): Promise<{ error: Error | null }> {
+  const t = body.trim();
+  if (!t) return { error: new Error('评论不能为空') };
+  const { error } = await supabase.from('post_comments').insert({ post_id: postId, user_id: userId, body: t });
+  return { error: error as Error | null };
+}
+
+function extFromUri(uri: string): string {
+  const clean = uri.split('?')[0] || '';
+  const m = clean.match(/\.(\w+)$/);
+  if (!m) return 'jpg';
+  const e = m[1].toLowerCase();
+  if (e === 'jpeg') return 'jpg';
+  return e;
+}
+
+export async function createPostWithImages(
+  supabase: SupabaseClient,
+  authorId: string,
+  body: string,
+  imageUris: string[],
+): Promise<{ error: Error | null }> {
+  const text = body.trim();
+  if (!text && imageUris.length === 0) return { error: new Error('请填写文字或添加至少一张图片') };
+
+  const { data: post, error: insErr } = await supabase
+    .from('posts')
+    .insert({ author_id: authorId, body: text })
+    .select('id')
+    .single();
+  if (insErr || !post) return { error: insErr || new Error('发布失败') };
+
+  const postId = post.id as string;
+
+  for (let i = 0; i < imageUris.length; i++) {
+    const uri = imageUris[i];
+    const ext = extFromUri(uri);
+    const path = `${authorId}/${postId}/${i}.${ext}`;
+    const res = await fetch(uri);
+    const blob = await res.blob();
+    const { error: upErr } = await supabase.storage.from(POST_IMAGES_BUCKET).upload(path, blob, {
+      contentType: blob.type || 'image/jpeg',
+      upsert: false,
+    });
+    if (upErr) {
+      await supabase.from('posts').delete().eq('id', postId);
+      return { error: upErr };
+    }
+    const { error: imgRowErr } = await supabase.from('post_images').insert({
+      post_id: postId,
+      storage_path: path,
+      sort_order: i,
+    });
+    if (imgRowErr) return { error: imgRowErr };
+  }
+
+  return { error: null };
+}

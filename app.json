@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "name": "missed-encounters-starter",
+    "slug": "missed-encounters-starter",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "resizeMode": "contain",
+      "backgroundColor": "#FFF1F5"
+    },
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#FFF1F5"
+      }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "bd98a32a-5cae-4453-bbbd-15a09845d377"
+      }
+    }
+  }
+}
