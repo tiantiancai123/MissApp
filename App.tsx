@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Component, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -16,6 +16,27 @@ import {
 import { FootprintsScreen } from './src/components/FootprintsScreen';
 import { supabase } from './src/lib/supabase';
 import { generateDayOutPlan } from './src/lib/dayOutPlan';
+
+class ErrorBoundary extends Component<
+  { children: React.ReactNode },
+  { hasError: boolean; error: string }
+> {
+  state = { hasError: false, error: '' };
+  static getDerivedStateFromError(err: Error) {
+    return { hasError: true, error: String(err) };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 32, backgroundColor: '#FFF1F5' }}>
+          <Text style={{ fontSize: 18, fontWeight: '700', marginBottom: 12, color: '#DC2626' }}>应用出错了</Text>
+          <Text style={{ fontSize: 14, color: '#444', textAlign: 'center' }} selectable>{this.state.error}</Text>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const PROFILES_TABLE = 'profiles';
 
@@ -112,7 +133,7 @@ async function ensureProfile(userId: string, userName: string) {
   return { error };
 }
 
-export default function App() {
+function AppInner() {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -613,6 +634,14 @@ export default function App() {
         </>
       )}
     </SafeAreaView>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppInner />
+    </ErrorBoundary>
   );
 }
 
