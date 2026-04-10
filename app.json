@@ -13,12 +13,17 @@
       "**/*"
     ],
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.danney.soloweekend",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
       "adaptiveIcon": {
         "backgroundColor": "#FFF1F5"
-      }
+      },
+      "package": "com.danney.soloweekend"
     },
     "extra": {
       "eas": {
