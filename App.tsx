@@ -14,8 +14,12 @@ import {
   View,
 } from 'react-native';
 import { FootprintsScreen } from './src/components/FootprintsScreen';
+import { PlanDetailScreen } from './src/screens/PlanDetailScreen';
+import { TodayRouteScreen } from './src/screens/TodayRouteScreen';
+import { MatchesScreen } from './src/screens/MatchesScreen';
 import { supabase } from './src/lib/supabase';
 import { generateDayOutPlan } from './src/lib/dayOutPlan';
+import { savePlan, loadMyPlans, type SavedPlan } from './src/lib/plansApi';
 
 class ErrorBoundary extends Component<
   { children: React.ReactNode },
@@ -146,9 +150,13 @@ function AppInner() {
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const isAuthed = useMemo(() => Boolean(authUserId), [authUserId]);
 
-  /** 登录后：首页 / 今日计划 / 足迹（方案 A 全站可见）；设置以弹层打开 */
-  const [authedScreen, setAuthedScreen] = useState<'hub' | 'dayPlan' | 'footprints'>('hub');
+  /** 登录后屏幕导航 */
+  const [authedScreen, setAuthedScreen] = useState<'hub' | 'dayPlan' | 'footprints' | 'savedPlans' | 'planDetail' | 'todayRoute' | 'matches'>('hub');
   const [planSteps, setPlanSteps] = useState<string[]>([]);
+  const [savedPlans, setSavedPlans] = useState<SavedPlan[]>([]);
+  const [activePlanId, setActivePlanId] = useState<string | null>(null);
+  const [activePlan, setActivePlan] = useState<SavedPlan | null>(null);
+  const [savingPlan, setSavingPlan] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const hubEncouragements = useMemo(
@@ -329,6 +337,26 @@ function AppInner() {
     setAuthedScreen('dayPlan');
   }
 
+  async function handleSavePlan() {
+    if (!authUserId || planSteps.length === 0) return;
+    setSavingPlan(true);
+    const today = new Date().toISOString().slice(0, 10);
+    const { plan, error } = await savePlan(supabase, authUserId, '今日出游计划', today, planSteps);
+    setSavingPlan(false);
+    if (error) { Alert.alert('收藏失败', error.message); return; }
+    Alert.alert('已收藏 🌸', '去「我的计划」添加具体地点，然后开始今日路线吧！', [
+      { text: '去添加地点', onPress: () => { setActivePlanId(plan!.id); setAuthedScreen('planDetail'); } },
+      { text: '稍后再说', style: 'cancel' },
+    ]);
+  }
+
+  async function openSavedPlans() {
+    if (!authUserId) return;
+    const { plans } = await loadMyPlans(supabase, authUserId);
+    setSavedPlans(plans);
+    setAuthedScreen('savedPlans');
+  }
+
   function regenerateDayPlan() {
     setPlanSteps(generateDayOutPlan());
   }
@@ -353,6 +381,54 @@ function AppInner() {
     <SafeAreaView style={styles.safe}>
       {isAuthed && authedScreen === 'footprints' && authUserId ? (
         <FootprintsScreen userId={authUserId} onBack={() => setAuthedScreen('hub')} />
+      ) : isAuthed && authedScreen === 'matches' && authUserId ? (
+        <MatchesScreen userId={authUserId} onBack={() => setAuthedScreen('hub')} />
+      ) : isAuthed && authedScreen === 'planDetail' && activePlanId && authUserId ? (
+        <PlanDetailScreen
+          planId={activePlanId}
+          userId={authUserId}
+          onBack={() => setAuthedScreen('savedPlans')}
+          onStartTracking={(plan) => { setActivePlan(plan); setAuthedScreen('todayRoute'); }}
+        />
+      ) : isAuthed && authedScreen === 'todayRoute' && activePlan && authUserId ? (
+        <TodayRouteScreen
+          plan={activePlan}
+          userId={authUserId}
+          onBack={() => setAuthedScreen('planDetail')}
+          onGoMatches={() => setAuthedScreen('matches')}
+        />
+      ) : isAuthed && authedScreen === 'savedPlans' && authUserId ? (
+        <SafeAreaView style={styles.safe}>
+          <View style={{ flex: 1, backgroundColor: '#FFF1F5' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', padding: 16 }}>
+              <Pressable onPress={() => setAuthedScreen('hub')} style={({ pressed }) => [{ paddingRight: 12 }, pressed && { opacity: 0.7 }]}>
+                <Text style={{ fontSize: 16, fontWeight: '600', color: '#DB2777' }}>‹ 返回</Text>
+              </Pressable>
+              <Text style={{ fontSize: 18, fontWeight: '700', color: '#1C1917' }}>我的路线计划</Text>
+            </View>
+            {savedPlans.length === 0 ? (
+              <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 32 }}>
+                <Text style={{ fontSize: 32, marginBottom: 12 }}>🌸</Text>
+                <Text style={{ fontSize: 16, fontWeight: '700', color: '#1C1917', marginBottom: 8 }}>还没有收藏的计划</Text>
+                <Text style={{ fontSize: 14, color: '#8B6B78', textAlign: 'center' }}>去「今日出游计划」生成一份，点击「收藏」后回来添加地点</Text>
+              </View>
+            ) : (
+              savedPlans.map((plan) => (
+                <Pressable
+                  key={plan.id}
+                  onPress={() => { setActivePlanId(plan.id); setAuthedScreen('planDetail'); }}
+                  style={({ pressed }) => [{
+                    backgroundColor: '#fff', margin: 16, marginTop: 0, borderRadius: 16, padding: 16,
+                    borderWidth: 1, borderColor: '#FBCFE8', opacity: pressed ? 0.85 : 1,
+                  }]}
+                >
+                  <Text style={{ fontSize: 15, fontWeight: '700', color: '#1C1917' }}>{plan.title}</Text>
+                  <Text style={{ fontSize: 12, color: '#8B6B78', marginTop: 4 }}>📅 {plan.plan_date}  · {plan.locations.length} 个地点</Text>
+                </Pressable>
+              ))
+            )}
+          </View>
+        </SafeAreaView>
       ) : (
         <>
       <KeyboardAvoidingView
@@ -518,9 +594,19 @@ function AppInner() {
                     <Text style={styles.hubTopBtnMutedText}>足迹记录</Text>
                     <Text style={styles.hubSoon}>动态 · 我的主页</Text>
                   </Pressable>
-                  <Pressable disabled style={[styles.hubTopBtn, styles.hubTopBtnMuted]}>
+                  <Pressable
+                    onPress={() => setAuthedScreen('matches')}
+                    style={({ pressed }) => [styles.hubTopBtn, styles.hubTopBtnMuted, pressed && styles.pressed]}
+                  >
                     <Text style={styles.hubTopBtnMutedText}>心动匹配</Text>
-                    <Text style={styles.hubSoon}>即将上线</Text>
+                    <Text style={styles.hubSoon}>查看今日匹配</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={openSavedPlans}
+                    style={({ pressed }) => [styles.hubTopBtn, styles.hubTopBtnMuted, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.hubTopBtnMutedText}>我的路线计划</Text>
+                    <Text style={styles.hubSoon}>查看已收藏计划</Text>
                   </Pressable>
                 </View>
 
@@ -567,6 +653,13 @@ function AppInner() {
                   style={({ pressed }) => [styles.secondaryBtn, pressed && styles.pressed]}
                 >
                   <Text style={styles.secondaryBtnText}>不满意？重新生成一份</Text>
+                </Pressable>
+                <Pressable
+                  onPress={handleSavePlan}
+                  disabled={savingPlan}
+                  style={({ pressed }) => [styles.primaryBtn, { marginTop: 10 }, pressed && styles.primaryBtnPressed, savingPlan && styles.primaryBtnDisabled]}
+                >
+                  {savingPlan ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>收藏这份计划 🌸</Text>}
                 </Pressable>
               </>
             )}

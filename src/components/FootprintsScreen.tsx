@@ -19,6 +19,8 @@ import { supabase } from '../lib/supabase';
 import {
   addComment,
   createPostWithImages,
+  deleteComment,
+  deletePost,
   loadEnrichedPosts,
   toggleLike,
   type EnrichedPost,
@@ -32,12 +34,26 @@ const C = {
   muted: '#8B6B78',
   border: '#FBCFE8',
   inputBg: '#FFF5F9',
+  danger: '#DC2626',
 };
 
 type Props = {
   userId: string;
   onBack: () => void;
 };
+
+function confirmAction(title: string, message: string, onConfirm: () => void) {
+  if (Platform.OS === 'web') {
+    if (window.confirm(`${title}\n${message}`)) {
+      onConfirm();
+    }
+  } else {
+    Alert.alert(title, message, [
+      { text: '取消', style: 'cancel' },
+      { text: '删除', style: 'destructive', onPress: onConfirm },
+    ]);
+  }
+}
 
 function formatTime(iso: string): string {
   try {
@@ -58,6 +74,7 @@ export function FootprintsScreen({ userId, onBack }: Props) {
   const [composeUris, setComposeUris] = useState<string[]>([]);
   const [publishing, setPublishing] = useState(false);
   const [commentText, setCommentText] = useState<Record<string, string>>({});
+  const [replyTarget, setReplyTarget] = useState<{ postId: string; name: string } | null>(null);
 
   const load = useCallback(async () => {
     const { posts: list, error } = await loadEnrichedPosts(supabase, userId, tab === 'feed' ? 'feed' : 'mine');
@@ -109,6 +126,14 @@ export function FootprintsScreen({ userId, onBack }: Props) {
     );
   }
 
+  function onReply(postId: string, authorName: string) {
+    setReplyTarget({ postId, name: authorName });
+    setCommentText((m) => ({
+      ...m,
+      [postId]: `回复 ${authorName}：`,
+    }));
+  }
+
   async function onSendComment(postId: string) {
     const t = (commentText[postId] || '').trim();
     if (!t) return;
@@ -118,7 +143,30 @@ export function FootprintsScreen({ userId, onBack }: Props) {
       return;
     }
     setCommentText((m) => ({ ...m, [postId]: '' }));
+    setReplyTarget(null);
     await load();
+  }
+
+  function onDeleteComment(commentId: string) {
+    confirmAction('删除评论', '确定要删除这条评论吗？', async () => {
+      const { error } = await deleteComment(supabase, commentId);
+      if (error) {
+        Alert.alert('删除失败', error.message || String(error));
+        return;
+      }
+      await load();
+    });
+  }
+
+  function onDeletePost(postId: string) {
+    confirmAction('删除动态', '确定要删除这条动态吗？删除后不可恢复。', async () => {
+      const { error } = await deletePost(supabase, postId, userId);
+      if (error) {
+        Alert.alert('删除失败', error.message || String(error));
+        return;
+      }
+      await load();
+    });
   }
 
   async function pickImages() {
@@ -140,6 +188,10 @@ export function FootprintsScreen({ userId, onBack }: Props) {
     setComposeUris(next);
   }
 
+  function removeComposeImage(index: number) {
+    setComposeUris((prev) => prev.filter((_, i) => i !== index));
+  }
+
   async function publish() {
     setPublishing(true);
     try {
@@ -151,8 +203,8 @@ export function FootprintsScreen({ userId, onBack }: Props) {
       setComposeOpen(false);
       setComposeBody('');
       setComposeUris([]);
-    await load();
-    Alert.alert('已发布', '你的足迹已上线。');
+      await load();
+      Alert.alert('已发布', '你的足迹已上线。');
     } finally {
       setPublishing(false);
     }
@@ -161,6 +213,7 @@ export function FootprintsScreen({ userId, onBack }: Props) {
   function renderPost({ item }: { item: EnrichedPost }) {
     const name = item.author_name || item.author_id.slice(0, 6);
     const draft = commentText[item.id] ?? '';
+    const isOwn = item.author_id === userId;
 
     return (
       <View style={styles.postCard}>
@@ -172,6 +225,14 @@ export function FootprintsScreen({ userId, onBack }: Props) {
             <Text style={styles.authorName}>{name}</Text>
             <Text style={styles.timeText}>{formatTime(item.created_at)}</Text>
           </View>
+          {isOwn ? (
+            <Pressable
+              onPress={() => onDeletePost(item.id)}
+              style={({ pressed }) => [styles.deletePostBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.deletePostText}>删除</Text>
+            </Pressable>
+          ) : null}
         </View>
         {item.body ? <Text style={styles.postBody}>{item.body}</Text> : null}
         {item.imageUrls.length > 0 ? (
@@ -192,12 +253,40 @@ export function FootprintsScreen({ userId, onBack }: Props) {
         </View>
         {item.comments.length > 0 ? (
           <View style={styles.commentBlock}>
-            {item.comments.map((c) => (
-              <Text key={c.id} style={styles.commentLine}>
-                <Text style={styles.commentAuthor}>{c.author_name || '用户'}：</Text>
-                {c.body}
-              </Text>
-            ))}
+            {item.comments.map((c) => {
+              const cName = c.author_name || '用户';
+              const isMyComment = c.user_id === userId;
+              return (
+                <View key={c.id} style={styles.commentRow}>
+                  <Pressable
+                    onPress={() => onReply(item.id, cName)}
+                    style={styles.commentContentWrap}
+                  >
+                    <Text style={styles.commentLine}>
+                      <Text style={styles.commentAuthor}>{cName}：</Text>
+                      {c.body}
+                    </Text>
+                  </Pressable>
+                  {isMyComment ? (
+                    <Pressable
+                      onPress={() => onDeleteComment(c.id)}
+                      hitSlop={8}
+                      style={({ pressed }) => [styles.deleteCommentBtn, pressed && styles.pressed]}
+                    >
+                      <Text style={styles.deleteCommentText}>删除</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+        {replyTarget?.postId === item.id ? (
+          <View style={styles.replyHintRow}>
+            <Text style={styles.replyHintText}>回复 {replyTarget.name}</Text>
+            <Pressable onPress={() => { setReplyTarget(null); setCommentText((m) => ({ ...m, [item.id]: '' })); }} hitSlop={8}>
+              <Text style={styles.replyHintCancel}>取消</Text>
+            </Pressable>
           </View>
         ) : null}
         <View style={styles.commentInputRow}>
@@ -279,9 +368,18 @@ export function FootprintsScreen({ userId, onBack }: Props) {
               value={composeBody}
               onChangeText={setComposeBody}
             />
-            <ScrollView horizontal style={styles.thumbRow}>
-              {composeUris.map((uri) => (
-                <Image key={uri} source={{ uri }} style={styles.thumb} />
+            <ScrollView horizontal style={styles.thumbRow} showsHorizontalScrollIndicator={false}>
+              {composeUris.map((uri, idx) => (
+                <View key={uri} style={styles.thumbWrap}>
+                  <Image source={{ uri }} style={styles.thumb} />
+                  <Pressable
+                    onPress={() => removeComposeImage(idx)}
+                    style={({ pressed }) => [styles.thumbRemoveBtn, pressed && styles.pressed]}
+                    hitSlop={4}
+                  >
+                    <Text style={styles.thumbRemoveText}>✕</Text>
+                  </Pressable>
+                </View>
               ))}
             </ScrollView>
             <Pressable onPress={pickImages} style={styles.addImgBtn}>
@@ -364,6 +462,15 @@ const styles = StyleSheet.create({
   postHeadText: { marginLeft: 10, flex: 1 },
   authorName: { fontSize: 16, fontWeight: '700', color: C.text },
   timeText: { fontSize: 12, color: C.muted, marginTop: 2 },
+  deletePostBtn: {
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    backgroundColor: '#FEF2F2',
+  },
+  deletePostText: { fontSize: 12, fontWeight: '600', color: C.danger },
   postBody: { fontSize: 15, lineHeight: 22, color: C.text, marginBottom: 8 },
   imgRow: { marginBottom: 8, maxHeight: 160 },
   postImg: { width: 140, height: 140, borderRadius: 10, marginRight: 8, backgroundColor: C.inputBg },
@@ -378,8 +485,34 @@ const styles = StyleSheet.create({
     padding: 10,
     marginBottom: 8,
   },
-  commentLine: { fontSize: 14, color: C.text, lineHeight: 20, marginBottom: 4 },
+  commentRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    marginBottom: 4,
+  },
+  commentContentWrap: {
+    flex: 1,
+  },
+  commentLine: { fontSize: 14, color: C.text, lineHeight: 20 },
   commentAuthor: { fontWeight: '600', color: C.primary },
+  deleteCommentBtn: {
+    marginLeft: 8,
+    paddingVertical: 2,
+    paddingHorizontal: 6,
+  },
+  deleteCommentText: { fontSize: 12, color: C.danger },
+  replyHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 4,
+    paddingHorizontal: 4,
+    marginBottom: 4,
+    backgroundColor: '#FFF5F9',
+    borderRadius: 8,
+  },
+  replyHintText: { fontSize: 12, color: C.muted },
+  replyHintCancel: { fontSize: 12, fontWeight: '600', color: C.primary, paddingHorizontal: 6 },
   commentInputRow: { flexDirection: 'row', alignItems: 'center' },
   commentInput: {
     flex: 1,
@@ -423,8 +556,26 @@ const styles = StyleSheet.create({
     color: C.text,
     marginBottom: 10,
   },
-  thumbRow: { maxHeight: 88, marginBottom: 10 },
-  thumb: { width: 80, height: 80, borderRadius: 8, marginRight: 8 },
+  thumbRow: { maxHeight: 92, marginBottom: 10 },
+  thumbWrap: {
+    width: 80,
+    height: 80,
+    marginRight: 8,
+    position: 'relative',
+  },
+  thumb: { width: 80, height: 80, borderRadius: 8 },
+  thumbRemoveBtn: {
+    position: 'absolute',
+    top: -4,
+    right: -4,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  thumbRemoveText: { color: '#fff', fontSize: 12, fontWeight: '700', lineHeight: 14 },
   addImgBtn: {
     alignSelf: 'flex-start',
     paddingVertical: 10,

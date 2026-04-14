@@ -1,4 +1,7 @@
+import { Platform } from 'react-native';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import * as FileSystem from 'expo-file-system';
+import { decode } from 'base64-arraybuffer';
 
 export const POST_IMAGES_BUCKET = 'post-images';
 
@@ -139,6 +142,33 @@ export async function addComment(
   return { error: error as Error | null };
 }
 
+export async function deleteComment(
+  supabase: SupabaseClient,
+  commentId: string,
+): Promise<{ error: Error | null }> {
+  const { error } = await supabase.from('post_comments').delete().eq('id', commentId);
+  return { error: error as Error | null };
+}
+
+export async function deletePost(
+  supabase: SupabaseClient,
+  postId: string,
+  authorId: string,
+): Promise<{ error: Error | null }> {
+  const { data: imgs } = await supabase
+    .from('post_images')
+    .select('storage_path')
+    .eq('post_id', postId);
+
+  if (imgs?.length) {
+    const paths = imgs.map((i) => i.storage_path);
+    await supabase.storage.from(POST_IMAGES_BUCKET).remove(paths);
+  }
+
+  const { error } = await supabase.from('posts').delete().eq('id', postId).eq('author_id', authorId);
+  return { error: error as Error | null };
+}
+
 function extFromUri(uri: string): string {
   const clean = uri.split('?')[0] || '';
   const m = clean.match(/\.(\w+)$/);
@@ -146,6 +176,24 @@ function extFromUri(uri: string): string {
   const e = m[1].toLowerCase();
   if (e === 'jpeg') return 'jpg';
   return e;
+}
+
+async function readFileForUpload(
+  uri: string,
+  ext: string,
+): Promise<{ body: ArrayBuffer | Blob; contentType: string }> {
+  const contentType = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+
+  if (Platform.OS === 'web') {
+    const res = await fetch(uri);
+    const blob = await res.blob();
+    return { body: blob, contentType: blob.type || contentType };
+  }
+
+  const base64 = await FileSystem.readAsStringAsync(uri, {
+    encoding: FileSystem.EncodingType.Base64,
+  });
+  return { body: decode(base64), contentType };
 }
 
 export async function createPostWithImages(
@@ -170,10 +218,11 @@ export async function createPostWithImages(
     const uri = imageUris[i];
     const ext = extFromUri(uri);
     const path = `${authorId}/${postId}/${i}.${ext}`;
-    const res = await fetch(uri);
-    const blob = await res.blob();
-    const { error: upErr } = await supabase.storage.from(POST_IMAGES_BUCKET).upload(path, blob, {
-      contentType: blob.type || 'image/jpeg',
+
+    const { body: fileBody, contentType } = await readFileForUpload(uri, ext);
+
+    const { error: upErr } = await supabase.storage.from(POST_IMAGES_BUCKET).upload(path, fileBody, {
+      contentType,
       upsert: false,
     });
     if (upErr) {

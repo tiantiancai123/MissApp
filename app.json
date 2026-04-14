@@ -16,15 +16,33 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.danney.soloweekend",
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSLocationWhenInUseUsageDescription": "用于追踪你今日的出游路线，自动打卡到过的地方。",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。",
+        "NSLocationAlwaysUsageDescription": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。"
       }
     },
     "android": {
       "adaptiveIcon": {
         "backgroundColor": "#FFF1F5"
       },
-      "package": "com.danney.soloweekend"
+      "package": "com.danney.soloweekend",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION"
+      ]
     },
+    "plugins": [
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。"
+        }
+      ]
+    ],
     "extra": {
       "eas": {
         "projectId": "bd98a32a-5cae-4453-bbbd-15a09845d377"
