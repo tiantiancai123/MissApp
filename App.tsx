@@ -17,9 +17,14 @@ import { FootprintsScreen } from './src/components/FootprintsScreen';
 import { PlanDetailScreen } from './src/screens/PlanDetailScreen';
 import { TodayRouteScreen } from './src/screens/TodayRouteScreen';
 import { MatchesScreen } from './src/screens/MatchesScreen';
+import { EditProfileScreen } from './src/screens/EditProfileScreen';
+import { DebugLogModal } from './src/components/DebugLogModal';
+import { AmapGeolocationWebView } from './src/components/AmapGeolocationWebView';
 import { supabase } from './src/lib/supabase';
 import { generateDayOutPlan } from './src/lib/dayOutPlan';
-import { savePlan, loadMyPlans, type SavedPlan } from './src/lib/plansApi';
+import { savePlan, loadMyPlans, deleteSavedPlan, type SavedPlan } from './src/lib/plansApi';
+import { warmupLocation } from './src/lib/locationTask';
+import { loadTotalUnread } from './src/lib/matchApi';
 
 class ErrorBoundary extends Component<
   { children: React.ReactNode },
@@ -151,13 +156,15 @@ function AppInner() {
   const isAuthed = useMemo(() => Boolean(authUserId), [authUserId]);
 
   /** 登录后屏幕导航 */
-  const [authedScreen, setAuthedScreen] = useState<'hub' | 'dayPlan' | 'footprints' | 'savedPlans' | 'planDetail' | 'todayRoute' | 'matches'>('hub');
+  const [authedScreen, setAuthedScreen] = useState<'hub' | 'dayPlan' | 'footprints' | 'savedPlans' | 'planDetail' | 'todayRoute' | 'matches' | 'editProfile'>('hub');
+  const [totalUnread, setTotalUnread] = useState(0);
   const [planSteps, setPlanSteps] = useState<string[]>([]);
   const [savedPlans, setSavedPlans] = useState<SavedPlan[]>([]);
   const [activePlanId, setActivePlanId] = useState<string | null>(null);
   const [activePlan, setActivePlan] = useState<SavedPlan | null>(null);
   const [savingPlan, setSavingPlan] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
 
   const hubEncouragements = useMemo(
     () => [
@@ -206,8 +213,20 @@ function AppInner() {
   useEffect(() => {
     if (authedScreen === 'hub') {
       setHubEncouragement(hubEncouragements[Math.floor(Math.random() * hubEncouragements.length)]);
+      if (authUserId) {
+        loadTotalUnread(supabase, authUserId).then(setTotalUnread).catch(() => {});
+      }
     }
-  }, [authedScreen, hubEncouragements]);
+  }, [authedScreen, hubEncouragements, authUserId]);
+
+  // 回到首页时每隔 30 秒刷新一次未读数
+  useEffect(() => {
+    if (!authUserId || authedScreen !== 'hub') return;
+    const id = setInterval(() => {
+      loadTotalUnread(supabase, authUserId).then(setTotalUnread).catch(() => {});
+    }, 30_000);
+    return () => clearInterval(id);
+  }, [authedScreen, authUserId]);
 
   useEffect(() => {
     let mounted = true;
@@ -229,6 +248,9 @@ function AppInner() {
     const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
       applySession(session);
     });
+
+    // 预热定位：App 启动时偷偷跑一次，之后进详情页秒命中
+    void warmupLocation();
 
     return () => {
       mounted = false;
@@ -340,14 +362,26 @@ function AppInner() {
   async function handleSavePlan() {
     if (!authUserId || planSteps.length === 0) return;
     setSavingPlan(true);
-    const today = new Date().toISOString().slice(0, 10);
-    const { plan, error } = await savePlan(supabase, authUserId, '今日出游计划', today, planSteps);
-    setSavingPlan(false);
-    if (error) { Alert.alert('收藏失败', error.message); return; }
-    Alert.alert('已收藏 🌸', '去「我的计划」添加具体地点，然后开始今日路线吧！', [
-      { text: '去添加地点', onPress: () => { setActivePlanId(plan!.id); setAuthedScreen('planDetail'); } },
-      { text: '稍后再说', style: 'cancel' },
-    ]);
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const { data: existing } = await supabase
+        .from('saved_plans')
+        .select('id')
+        .eq('user_id', authUserId)
+        .eq('plan_date', today);
+      if ((existing?.length ?? 0) >= 3) {
+        Alert.alert('今日收藏已满 🌸', '每天最多收藏 3 条出游计划，去「我的路线计划」里看看吧。');
+        return;
+      }
+      const { plan, error } = await savePlan(supabase, authUserId, '今日出游计划', today, planSteps);
+      if (error) { Alert.alert('收藏失败', error.message); return; }
+      Alert.alert('已收藏 🌸', '去「我的计划」添加具体地点，然后开始今日路线吧！', [
+        { text: '去添加地点', onPress: () => { setActivePlanId(plan!.id); setAuthedScreen('planDetail'); } },
+        { text: '稍后再说', style: 'cancel' },
+      ]);
+    } finally {
+      setSavingPlan(false);
+    }
   }
 
   async function openSavedPlans() {
@@ -355,6 +389,25 @@ function AppInner() {
     const { plans } = await loadMyPlans(supabase, authUserId);
     setSavedPlans(plans);
     setAuthedScreen('savedPlans');
+  }
+
+  async function handleDeletePlan(plan: SavedPlan) {
+    Alert.alert(
+      '删除这条计划？',
+      `确定要删除「${plan.title}」（${plan.plan_date}）吗？已打卡的记录不会被影响，但计划内容和收藏的地点会被删除。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '删除',
+          style: 'destructive',
+          onPress: async () => {
+            const { error } = await deleteSavedPlan(supabase, plan.id);
+            if (error) { Alert.alert('删除失败', error.message); return; }
+            setSavedPlans((prev) => prev.filter((p) => p.id !== plan.id));
+          },
+        },
+      ],
+    );
   }
 
   function regenerateDayPlan() {
@@ -382,7 +435,13 @@ function AppInner() {
       {isAuthed && authedScreen === 'footprints' && authUserId ? (
         <FootprintsScreen userId={authUserId} onBack={() => setAuthedScreen('hub')} />
       ) : isAuthed && authedScreen === 'matches' && authUserId ? (
-        <MatchesScreen userId={authUserId} onBack={() => setAuthedScreen('hub')} />
+        <MatchesScreen
+          userId={authUserId}
+          onBack={() => setAuthedScreen('hub')}
+          onUnreadChange={setTotalUnread}
+        />
+      ) : isAuthed && authedScreen === 'editProfile' && authUserId ? (
+        <EditProfileScreen userId={authUserId} onBack={() => setAuthedScreen('hub')} />
       ) : isAuthed && authedScreen === 'planDetail' && activePlanId && authUserId ? (
         <PlanDetailScreen
           planId={activePlanId}
@@ -413,19 +472,65 @@ function AppInner() {
                 <Text style={{ fontSize: 14, color: '#8B6B78', textAlign: 'center' }}>去「今日出游计划」生成一份，点击「收藏」后回来添加地点</Text>
               </View>
             ) : (
-              savedPlans.map((plan) => (
-                <Pressable
-                  key={plan.id}
-                  onPress={() => { setActivePlanId(plan.id); setAuthedScreen('planDetail'); }}
-                  style={({ pressed }) => [{
-                    backgroundColor: '#fff', margin: 16, marginTop: 0, borderRadius: 16, padding: 16,
-                    borderWidth: 1, borderColor: '#FBCFE8', opacity: pressed ? 0.85 : 1,
-                  }]}
-                >
-                  <Text style={{ fontSize: 15, fontWeight: '700', color: '#1C1917' }}>{plan.title}</Text>
-                  <Text style={{ fontSize: 12, color: '#8B6B78', marginTop: 4 }}>📅 {plan.plan_date}  · {plan.locations.length} 个地点</Text>
-                </Pressable>
-              ))
+              <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
+                {(() => {
+                  const groups = savedPlans.reduce<Record<string, SavedPlan[]>>((acc, p) => {
+                    (acc[p.plan_date] = acc[p.plan_date] || []).push(p);
+                    return acc;
+                  }, {});
+                  const dates = Object.keys(groups).sort((a, b) => b.localeCompare(a));
+                  return dates.map((date) => (
+                    <View key={date} style={{ marginHorizontal: 16, marginBottom: 18 }}>
+                      <Text style={{ fontSize: 13, fontWeight: '700', color: '#DB2777', marginBottom: 8 }}>
+                        📅 {date}  · 共 {groups[date].length} 条
+                      </Text>
+                      {groups[date].map((plan, idx) => (
+                        <View
+                          key={plan.id}
+                          style={{
+                            backgroundColor: '#fff', borderRadius: 14, marginBottom: 8,
+                            borderWidth: 1, borderColor: '#FBCFE8',
+                            flexDirection: 'row', alignItems: 'center',
+                          }}
+                        >
+                          <Pressable
+                            onPress={() => { setActivePlanId(plan.id); setAuthedScreen('planDetail'); }}
+                            style={({ pressed }) => [{
+                              flex: 1, padding: 14, flexDirection: 'row', alignItems: 'center',
+                              opacity: pressed ? 0.85 : 1,
+                            }]}
+                          >
+                            <View style={{
+                              width: 28, height: 28, borderRadius: 14, backgroundColor: '#FBCFE8',
+                              alignItems: 'center', justifyContent: 'center', marginRight: 10,
+                            }}>
+                              <Text style={{ fontSize: 13, fontWeight: '700', color: '#DB2777' }}>{idx + 1}</Text>
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ fontSize: 14, fontWeight: '700', color: '#1C1917' }}>{plan.title}</Text>
+                              <Text style={{ fontSize: 12, color: '#8B6B78', marginTop: 3 }}>
+                                {plan.locations.length} 个地点
+                              </Text>
+                            </View>
+                            <Text style={{ fontSize: 20, color: '#8B6B78' }}>›</Text>
+                          </Pressable>
+                          <Pressable
+                            onPress={() => handleDeletePlan(plan)}
+                            hitSlop={8}
+                            style={({ pressed }) => [{
+                              paddingHorizontal: 14, paddingVertical: 14,
+                              borderLeftWidth: 1, borderLeftColor: '#FBCFE8',
+                              opacity: pressed ? 0.6 : 1,
+                            }]}
+                          >
+                            <Text style={{ fontSize: 13, color: '#DC2626', fontWeight: '700' }}>删除</Text>
+                          </Pressable>
+                        </View>
+                      ))}
+                    </View>
+                  ));
+                })()}
+              </ScrollView>
             )}
           </View>
         </SafeAreaView>
@@ -598,8 +703,17 @@ function AppInner() {
                     onPress={() => setAuthedScreen('matches')}
                     style={({ pressed }) => [styles.hubTopBtn, styles.hubTopBtnMuted, pressed && styles.pressed]}
                   >
-                    <Text style={styles.hubTopBtnMutedText}>心动匹配</Text>
-                    <Text style={styles.hubSoon}>查看今日匹配</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+                      <Text style={styles.hubTopBtnMutedText}>心动匹配</Text>
+                      {totalUnread > 0 && (
+                        <View style={styles.hubUnreadBadge}>
+                          <Text style={styles.hubUnreadBadgeText}>
+                            {totalUnread > 99 ? '99+' : totalUnread}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={styles.hubSoon}>{totalUnread > 0 ? `${totalUnread} 条未读消息` : '查看所有匹配'}</Text>
                   </Pressable>
                   <Pressable
                     onPress={openSavedPlans}
@@ -705,6 +819,28 @@ function AppInner() {
               </View>
 
               <Pressable
+                onPress={() => { setSettingsOpen(false); setAuthedScreen('editProfile'); }}
+                style={({ pressed }) => [
+                  styles.outlineBtn,
+                  { marginTop: 4, borderColor: colors.primary },
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={[styles.outlineBtnText, { color: colors.primary }]}>编辑个人资料</Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => { setSettingsOpen(false); setDebugOpen(true); }}
+                style={({ pressed }) => [
+                  styles.outlineBtn,
+                  { marginTop: 4 },
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.outlineBtnText}>🐞 查看调试日志</Text>
+              </Pressable>
+
+              <Pressable
                 onPress={handleLogout}
                 disabled={loading}
                 style={({ pressed }) => [
@@ -724,6 +860,8 @@ function AppInner() {
           </View>
         </View>
       </Modal>
+
+      <DebugLogModal visible={debugOpen} onClose={() => setDebugOpen(false)} />
         </>
       )}
     </SafeAreaView>
@@ -734,6 +872,8 @@ export default function App() {
   return (
     <ErrorBoundary>
       <AppInner />
+      {/* 隐藏的高德 JS 定位 WebView，常驻整个 App 生命周期，供 webGeolocate() 调用 */}
+      <AmapGeolocationWebView />
     </ErrorBoundary>
   );
 }
@@ -1178,6 +1318,20 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: colors.muted,
     textAlign: 'center',
+  },
+  hubUnreadBadge: {
+    minWidth: 22,
+    height: 22,
+    borderRadius: 11,
+    paddingHorizontal: 7,
+    backgroundColor: colors.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  hubUnreadBadgeText: {
+    color: '#fff',
+    fontSize: 11,
+    fontWeight: '800',
   },
   backRow: {
     alignSelf: 'flex-start',

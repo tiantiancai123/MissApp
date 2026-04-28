@@ -94,7 +94,13 @@ CREATE POLICY "matches_select_own" ON public.matches FOR SELECT TO authenticated
 
 DROP POLICY IF EXISTS "matches_insert_own" ON public.matches;
 CREATE POLICY "matches_insert_own" ON public.matches FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() = user_a);
+  WITH CHECK (auth.uid() = user_a OR auth.uid() = user_b);
+
+-- upsert 冲突时会走 UPDATE，需要相应 policy；这里允许双方更新自己参与的匹配
+DROP POLICY IF EXISTS "matches_update_own" ON public.matches;
+CREATE POLICY "matches_update_own" ON public.matches FOR UPDATE TO authenticated
+  USING (auth.uid() = user_a OR auth.uid() = user_b)
+  WITH CHECK (auth.uid() = user_a OR auth.uid() = user_b);
 
 -- ---------- 聊天消息 ----------
 CREATE TABLE IF NOT EXISTS public.messages (

@@ -37,10 +37,12 @@ function profileMap(rows: { id: string; user_name: string | null }[] | null): Re
 export async function loadEnrichedPosts(
   supabase: SupabaseClient,
   currentUserId: string,
-  mode: 'feed' | 'mine',
+  mode: 'feed' | 'mine' | 'user',
+  targetUserId?: string,
 ): Promise<{ posts: EnrichedPost[]; error: Error | null }> {
   let q = supabase.from('posts').select('id, author_id, body, created_at').order('created_at', { ascending: false }).limit(80);
   if (mode === 'mine') q = q.eq('author_id', currentUserId);
+  else if (mode === 'user' && targetUserId) q = q.eq('author_id', targetUserId);
   const { data: posts, error: pe } = await q;
   if (pe) return { posts: [], error: pe };
   if (!posts?.length) return { posts: [], error: null };

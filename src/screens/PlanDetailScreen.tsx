@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  FlatList,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,9 +11,45 @@ import {
 } from 'react-native';
 import { supabase } from '../lib/supabase';
 import { loadPlanById, addLocationToPlan, removeLocationFromPlan, type SavedPlan, type PlanLocation } from '../lib/plansApi';
-import { searchPlaces, type AmapPoi } from '../lib/amapApi';
+import { searchNearby, searchPlaces, type AmapPoi } from '../lib/amapApi';
+import { getCurrentPosition, clearLocationCache } from '../lib/locationTask';
+import { loadTodayCheckins } from '../lib/checkinApi';
+import { DebugLogModal } from '../components/DebugLogModal';
+import { logDebug } from '../lib/debugLog';
 
 const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', muted: '#8B6B78', border: '#FBCFE8', inputBg: '#FFF5F9' };
+
+const POI_CATEGORIES = [
+  { label: '咖啡厅', types: '050500', icon: '☕', keywords: ['咖啡', '咖啡厅'] },
+  { label: '公园', types: '110101', icon: '🌳', keywords: ['公园', '绿地', '河边', '林荫', '步行', '散步', '自然', '高地'] },
+  { label: '书店', types: '140700', icon: '📚', keywords: ['书店', '图书馆', '书'] },
+  { label: '美术馆', types: '140200', icon: '🎨', keywords: ['美术馆', '展馆', '展厅', '看展', '城市展'] },
+  { label: '餐饮', types: '050000', icon: '🍜', keywords: ['吃饭', '用餐', '吃', '餐', '烤鱼', '火锅', '拉面', '轻食', '外卖', '堂食', '便利店'] },
+  { label: '景点', types: '110000', icon: '🏛️', keywords: ['景点', '景', '地标', '街区'] },
+  { label: '电影院', types: '080601', icon: '🎬', keywords: ['电影', '影院'] },
+  { label: '商场', types: '060100', icon: '🛍️', keywords: ['商场', '购物', '超市', '菜市场'] },
+  { label: '运动', types: '080000', icon: '⚽', keywords: ['运动', '爬山', '登山', '跑步', '骑行', '共享单车'] },
+];
+
+/** 从计划步骤文本中提取命中的类目 */
+function pickCategoriesFromSteps(steps: string[]): typeof POI_CATEGORIES {
+  const text = steps.join(' ');
+  const hit = POI_CATEGORIES.filter((c) => c.keywords.some((k) => text.includes(k)));
+  return hit.length > 0 ? hit : POI_CATEGORIES;
+}
+
+/** 把步骤文本中的命中关键词包装成高亮段 */
+function renderStepWithHighlight(text: string, keywordSet: Set<string>, baseStyle: any, hlStyle: any) {
+  if (keywordSet.size === 0) return <Text style={baseStyle}>{text}</Text>;
+  const keywords = [...keywordSet].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(`(${keywords.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'g');
+  const parts = text.split(pattern);
+  return (
+    <Text style={baseStyle}>
+      {parts.map((part, i) => (keywordSet.has(part) ? <Text key={i} style={hlStyle}>{part}</Text> : part))}
+    </Text>
+  );
+}
 
 type Props = {
   planId: string;
@@ -26,30 +61,93 @@ type Props = {
 export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Props) {
   const [plan, setPlan] = useState<SavedPlan | null>(null);
   const [loading, setLoading] = useState(true);
-  const [searchText, setSearchText] = useState('');
+  const [nearbyPois, setNearbyPois] = useState<AmapPoi[]>([]);
+  const [loadingNearby, setLoadingNearby] = useState(false);
+  const [nearbyError, setNearbyError] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [activeCategory, setActiveCategory] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [userPos, setUserPos] = useState<{ lat: number; lng: number } | null>(null);
+  const [locating, setLocating] = useState(true);
+  const [checkedLocIds, setCheckedLocIds] = useState<Set<string>>(new Set());
+  const [searchKeyword, setSearchKeyword] = useState('');
   const [searchResults, setSearchResults] = useState<AmapPoi[]>([]);
   const [searching, setSearching] = useState(false);
-  const [adding, setAdding] = useState(false);
+  const [manualAdding, setManualAdding] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
+
+  const matchedCategoryTypes = plan
+    ? new Set(pickCategoriesFromSteps(plan.steps).map((c) => c.types))
+    : new Set<string>();
+  const highlightSet = new Set<string>(
+    POI_CATEGORIES.filter((c) => matchedCategoryTypes.has(c.types)).flatMap((c) => c.keywords),
+  );
+  const allChecked = !!plan && plan.locations.length > 0 && plan.locations.every((l) => checkedLocIds.has(l.id));
 
   async function reload() {
     const { plan: p } = await loadPlanById(supabase, planId);
     setPlan(p);
+    if (p) {
+      const { checkins } = await loadTodayCheckins(supabase, userId);
+      setCheckedLocIds(new Set(checkins.map((c) => c.plan_location_id).filter(Boolean) as string[]));
+    }
+  }
+
+  async function fetchPos() {
+    logDebug('plan:fetchPos:start');
+    setLocating(true);
+    setUserPos(null);
+    await clearLocationCache();
+    const pos = await getCurrentPosition();
+    logDebug('plan:fetchPos:done', pos ? { lat: pos.lat.toFixed(5), lng: pos.lng.toFixed(5) } : 'null');
+    if (pos) setUserPos(pos);
+    setLocating(false);
   }
 
   useEffect(() => {
-    reload().then(() => setLoading(false));
+    // 先把 plan 信息拉回来就立刻渲染，定位在后台并行跑
+    (async () => {
+      await reload();
+      setLoading(false);
+    })();
+    fetchPos();
   }, []);
 
-  async function onSearch() {
-    if (!searchText.trim()) return;
-    setSearching(true);
-    const results = await searchPlaces(searchText);
-    setSearchResults(results);
-    setSearching(false);
+  async function loadNearby(types: string) {
+    if (!userPos) {
+      logDebug('plan:loadNearby:no-pos');
+      Alert.alert('定位中', '正在获取你的位置，请稍等几秒再试。');
+      return;
+    }
+    logDebug('plan:loadNearby:start', { types, lat: userPos.lat.toFixed(5), lng: userPos.lng.toFixed(5) });
+    setActiveCategory(types);
+    setLoadingNearby(true);
+    setNearbyError(null);
+    const { pois, errorMsg } = await searchNearby(userPos.lat, userPos.lng, types, 10000, 10);
+    logDebug('plan:loadNearby:done', { types, count: pois.length, err: errorMsg || null });
+    setNearbyPois(pois);
+    setNearbyError(errorMsg || null);
+    setLoadingNearby(false);
   }
+
+  // 定位一好，自动加载"命中类别"的第一项（用户打开页面通常就想看推荐的）
+  useEffect(() => {
+    if (!userPos || !plan || activeCategory) return;
+    const hits = pickCategoriesFromSteps(plan.steps);
+    const firstHit = hits[0];
+    if (firstHit) {
+      logDebug('plan:autoLoad', { types: firstHit.types, label: firstHit.label });
+      loadNearby(firstHit.types);
+    }
+  }, [userPos, plan?.id]);
 
   async function onAddPoi(poi: AmapPoi) {
     if (!plan) return;
+    const alreadyAdded = plan.locations.some((l) => l.amap_poi_id === poi.id);
+    if (alreadyAdded) {
+      Alert.alert('已添加', '这个地点已在计划中了');
+      return;
+    }
     setAdding(true);
     const { error } = await addLocationToPlan(supabase, plan.id, {
       name: poi.name,
@@ -60,11 +158,7 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
       sort_order: plan.locations.length,
     });
     if (error) Alert.alert('添加失败', error.message);
-    else {
-      setSearchText('');
-      setSearchResults([]);
-      await reload();
-    }
+    else await reload();
     setAdding(false);
   }
 
@@ -72,6 +166,51 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
     const { error } = await removeLocationFromPlan(supabase, locId);
     if (error) Alert.alert('删除失败', error.message);
     else await reload();
+  }
+
+  async function onSearchPlace() {
+    if (!searchKeyword.trim()) return;
+    setSearching(true);
+    setSearchResults([]);
+    setSearchError(null);
+    const { pois, errorMsg } = await searchPlaces(searchKeyword.trim());
+    setSearchResults(pois);
+    setSearchError(errorMsg || (pois.length === 0 ? '没有找到匹配的地点，换个关键词试试' : null));
+    setSearching(false);
+  }
+
+  async function onAddSearchResult(poi: AmapPoi) {
+    if (!plan) return;
+    if (plan.locations.some((l) => l.amap_poi_id === poi.id)) {
+      Alert.alert('已添加', '这个地点已在计划中了');
+      return;
+    }
+    setManualAdding(true);
+    const { error } = await addLocationToPlan(supabase, plan.id, {
+      name: poi.name,
+      address: poi.address,
+      lat: poi.lat,
+      lng: poi.lng,
+      amap_poi_id: poi.id,
+      sort_order: plan.locations.length,
+    });
+    if (error) Alert.alert('添加失败', error.message);
+    else {
+      setSearchKeyword('');
+      setSearchResults([]);
+      await reload();
+    }
+    setManualAdding(false);
+  }
+
+  function distKm(poi: AmapPoi): string {
+    if (!userPos) return '';
+    const R = 6371;
+    const dLat = ((poi.lat - userPos.lat) * Math.PI) / 180;
+    const dLng = ((poi.lng - userPos.lng) * Math.PI) / 180;
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos((userPos.lat * Math.PI) / 180) * Math.cos((poi.lat * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+    const km = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return km < 1 ? `${Math.round(km * 1000)}m` : `${km.toFixed(1)}km`;
   }
 
   if (loading) return <View style={styles.center}><ActivityIndicator color={C.primary} /></View>;
@@ -88,12 +227,22 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
           <Text style={styles.dateText}>📅 {plan.plan_date}</Text>
         </View>
         <Pressable
-          onPress={() => onStartTracking(plan)}
-          style={({ pressed }) => [styles.startBtn, pressed && styles.pressed]}
+          onPress={() => setDebugOpen(true)}
+          hitSlop={10}
+          style={({ pressed }) => [styles.debugBtn, pressed && styles.pressed]}
         >
-          <Text style={styles.startBtnText}>开始今日路线</Text>
+          <Text style={styles.debugBtnText}>🐞</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => onStartTracking(plan)}
+          style={({ pressed }) => [styles.startBtn, pressed && styles.pressed, plan.locations.length === 0 && styles.startBtnDisabled]}
+          disabled={plan.locations.length === 0}
+        >
+          <Text style={styles.startBtnText}>{allChecked ? '📍 去过的地方' : '开始今日路线'}</Text>
         </Pressable>
       </View>
+
+      <DebugLogModal visible={debugOpen} onClose={() => setDebugOpen(false)} />
 
       <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
         {/* 计划步骤 */}
@@ -102,16 +251,16 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
           {(plan.steps as string[]).map((s, i) => (
             <View key={i} style={styles.stepRow}>
               <Text style={styles.stepNum}>{i + 1}</Text>
-              <Text style={styles.stepText}>{s}</Text>
+              {renderStepWithHighlight(s, highlightSet, styles.stepText, styles.stepHighlight)}
             </View>
           ))}
         </View>
 
-        {/* 地点列表 */}
+        {/* 已选地点 */}
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>📍 计划地点（{plan.locations.length} 个）</Text>
           {plan.locations.length === 0 && (
-            <Text style={styles.muted}>还没有添加地点，在下方搜索高德地图上的地点并添加。</Text>
+            <Text style={styles.muted}>还没有添加地点，在下方选择感兴趣的类型，系统会自动推荐你附近 10 公里内的地点。</Text>
           )}
           {plan.locations.map((loc, idx) => (
             <View key={loc.id} style={styles.locRow}>
@@ -127,35 +276,140 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
           ))}
         </View>
 
-        {/* 搜索地点 */}
+        {/* 搜索添加地点 */}
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>🔍 搜索并添加地点</Text>
-          <View style={styles.searchRow}>
+          <Text style={styles.sectionTitle}>🔍 搜索添加地点</Text>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
             <TextInput
-              style={styles.searchInput}
-              placeholder="搜索地名，如「南山公园」"
+              style={[styles.manualInput, { flex: 1 }]}
+              placeholder="输入地点名称，如：星巴克"
               placeholderTextColor={C.muted}
-              value={searchText}
-              onChangeText={setSearchText}
-              onSubmitEditing={onSearch}
+              value={searchKeyword}
+              onChangeText={setSearchKeyword}
+              onSubmitEditing={onSearchPlace}
               returnKeyType="search"
             />
-            <Pressable onPress={onSearch} disabled={searching} style={({ pressed }) => [styles.searchBtn, pressed && styles.pressed]}>
-              {searching ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.searchBtnText}>搜索</Text>}
+            <Pressable
+              onPress={onSearchPlace}
+              disabled={searching}
+              style={({ pressed }) => [styles.searchBtn, pressed && styles.pressed]}
+            >
+              {searching
+                ? <ActivityIndicator color="#fff" size="small" />
+                : <Text style={styles.searchBtnText}>搜索</Text>}
             </Pressable>
           </View>
-          {searchResults.map((poi) => (
-            <Pressable key={poi.id} onPress={() => onAddPoi(poi)} disabled={adding} style={({ pressed }) => [styles.poiRow, pressed && styles.pressed]}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.poiName}>{poi.name}</Text>
-                <Text style={styles.poiAddr} numberOfLines={1}>{poi.address}</Text>
-              </View>
-              <Text style={styles.addText}>＋ 添加</Text>
-            </Pressable>
-          ))}
-          {searchResults.length === 0 && searchText.length > 0 && !searching && (
-            <Text style={styles.muted}>没有找到相关地点，换个关键词试试。</Text>
+          {searchError && (
+            <Text style={styles.errorText}>⚠️ {searchError}</Text>
           )}
+          {searchResults.map((poi) => {
+            const alreadyAdded = plan.locations.some((l) => l.amap_poi_id === poi.id);
+            return (
+              <Pressable
+                key={poi.id}
+                onPress={() => !alreadyAdded && onAddSearchResult(poi)}
+                disabled={manualAdding || alreadyAdded}
+                style={({ pressed }) => [
+                  styles.poiRow,
+                  { marginTop: 8 },
+                  pressed && !alreadyAdded && styles.pressed,
+                  alreadyAdded && styles.poiRowAdded,
+                ]}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.poiName}>{poi.name}</Text>
+                  <Text style={styles.poiAddr} numberOfLines={1}>{poi.address}</Text>
+                </View>
+                {alreadyAdded
+                  ? <Text style={styles.addedText}>✓ 已添加</Text>
+                  : <Text style={styles.addText}>＋ 添加</Text>}
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {/* 附近推荐 */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>🗺️ 附近 10 公里推荐</Text>
+
+          {/* 类别按钮：不等定位就先显示，让用户先看到能选什么 */}
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.categoryScroll} contentContainerStyle={styles.categoryContent}>
+            {POI_CATEGORIES.map((cat) => {
+              const isHit = matchedCategoryTypes.has(cat.types);
+              const isActive = activeCategory === cat.types;
+              const disabled = !userPos;
+              return (
+                <Pressable
+                  key={cat.types}
+                  onPress={() => loadNearby(cat.types)}
+                  disabled={disabled}
+                  style={[
+                    styles.categoryChip,
+                    isHit && styles.categoryChipHit,
+                    isActive && styles.categoryChipActive,
+                    disabled && styles.categoryChipDisabled,
+                  ]}
+                >
+                  <Text style={[
+                    styles.categoryChipText,
+                    isHit && styles.categoryChipTextHit,
+                    isActive && styles.categoryChipTextActive,
+                  ]}>
+                    {cat.icon} {cat.label}
+                  </Text>
+                  {isHit && !isActive && (
+                    <View style={styles.hitDot} />
+                  )}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+
+          {/* 定位状态提示 */}
+          {!userPos && locating && (
+            <Text style={styles.muted}>📡 正在获取你的位置...</Text>
+          )}
+          {!userPos && !locating && (
+            <View>
+              <Text style={styles.muted}>📍 定位失败，请点击重试。</Text>
+              <Pressable onPress={fetchPos} style={({ pressed }) => [styles.retryBtn, { marginTop: 8 }, pressed && styles.pressed]}>
+                <Text style={styles.retryBtnText}>🔄 重试定位</Text>
+              </Pressable>
+            </View>
+          )}
+
+          {/* POI 列表 */}
+          {userPos && loadingNearby && <ActivityIndicator color={C.primary} style={{ marginVertical: 12 }} />}
+          {userPos && !loadingNearby && nearbyError && (
+            <Text style={styles.errorText}>⚠️ {nearbyError}</Text>
+          )}
+          {userPos && !loadingNearby && !nearbyError && nearbyPois.length === 0 && activeCategory && (
+            <Text style={[styles.muted, { marginTop: 8 }]}>附近 10 公里内暂无此类地点</Text>
+          )}
+          {userPos && !loadingNearby && nearbyPois.map((poi) => {
+            const alreadyAdded = plan.locations.some((l) => l.amap_poi_id === poi.id);
+            return (
+              <Pressable
+                key={poi.id}
+                onPress={() => !alreadyAdded && onAddPoi(poi)}
+                disabled={adding || alreadyAdded}
+                style={({ pressed }) => [styles.poiRow, pressed && !alreadyAdded && styles.pressed, alreadyAdded && styles.poiRowAdded]}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.poiName}>{poi.name}</Text>
+                  <Text style={styles.poiAddr} numberOfLines={1}>{poi.address}</Text>
+                </View>
+                <View style={styles.poiRight}>
+                  <Text style={styles.distText}>{distKm(poi)}</Text>
+                  {alreadyAdded ? (
+                    <Text style={styles.addedText}>✓ 已添加</Text>
+                  ) : (
+                    <Text style={styles.addText}>＋ 添加</Text>
+                  )}
+                </View>
+              </Pressable>
+            );
+          })}
         </View>
       </ScrollView>
     </View>
@@ -168,15 +422,19 @@ const styles = StyleSheet.create({
   topBar: { flexDirection: 'row', alignItems: 'center', padding: 16, paddingTop: 12, gap: 8 },
   backBtn: { paddingRight: 8, paddingVertical: 4 },
   backText: { fontSize: 16, fontWeight: '600', color: C.primary },
+  debugBtn: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border },
+  debugBtnText: { fontSize: 16 },
   title: { fontSize: 16, fontWeight: '700', color: C.text },
   dateText: { fontSize: 12, color: C.muted, marginTop: 2 },
   startBtn: { backgroundColor: C.primary, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 10 },
   startBtnText: { color: '#fff', fontSize: 13, fontWeight: '700' },
+  startBtnDisabled: { opacity: 0.4 },
   section: { margin: 16, marginTop: 0, backgroundColor: C.card, borderRadius: 16, padding: 16, borderWidth: 1, borderColor: C.border },
   sectionTitle: { fontSize: 15, fontWeight: '700', color: C.text, marginBottom: 12 },
   stepRow: { flexDirection: 'row', marginBottom: 10 },
   stepNum: { width: 22, fontSize: 13, fontWeight: '800', color: C.primary },
   stepText: { flex: 1, fontSize: 14, lineHeight: 20, color: C.text },
+  stepHighlight: { fontWeight: '800', color: C.primary, backgroundColor: '#FCE7F3' },
   locRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 10, gap: 10 },
   locIndex: { width: 28, height: 28, borderRadius: 14, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' },
   locIndexText: { color: '#fff', fontSize: 13, fontWeight: '700' },
@@ -184,14 +442,30 @@ const styles = StyleSheet.create({
   locAddr: { fontSize: 12, color: C.muted, marginTop: 2 },
   removeBtn: { paddingHorizontal: 8, paddingVertical: 4 },
   removeBtnText: { fontSize: 12, color: '#DC2626' },
-  searchRow: { flexDirection: 'row', gap: 8, marginBottom: 12 },
-  searchInput: { flex: 1, borderWidth: 1, borderColor: C.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 14, color: C.text, backgroundColor: C.inputBg },
-  searchBtn: { backgroundColor: C.primary, paddingHorizontal: 14, borderRadius: 10, justifyContent: 'center' },
-  searchBtnText: { color: '#fff', fontWeight: '700', fontSize: 14 },
-  poiRow: { flexDirection: 'row', alignItems: 'center', padding: 10, backgroundColor: C.inputBg, borderRadius: 10, marginBottom: 8 },
+  categoryScroll: { marginBottom: 12 },
+  categoryContent: { gap: 8 },
+  categoryChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border, flexDirection: 'row', alignItems: 'center', gap: 4 },
+  categoryChipHit: { backgroundColor: '#FCE7F3', borderColor: C.primary, borderWidth: 1.5 },
+  categoryChipActive: { backgroundColor: C.primary, borderColor: C.primary },
+  categoryChipDisabled: { opacity: 0.5 },
+  categoryChipText: { fontSize: 13, fontWeight: '600', color: C.text },
+  categoryChipTextHit: { color: C.primary, fontWeight: '700' },
+  categoryChipTextActive: { color: '#fff' },
+  hitDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: C.primary },
+  poiRow: { flexDirection: 'row', alignItems: 'center', padding: 12, backgroundColor: C.inputBg, borderRadius: 12, marginBottom: 8, borderWidth: 1, borderColor: C.border },
+  poiRowAdded: { borderColor: '#86EFAC', backgroundColor: '#F0FDF4' },
   poiName: { fontSize: 14, fontWeight: '600', color: C.text },
   poiAddr: { fontSize: 12, color: C.muted, marginTop: 2 },
-  addText: { fontSize: 13, color: C.primary, fontWeight: '700', paddingLeft: 8 },
+  poiRight: { alignItems: 'flex-end', paddingLeft: 8, gap: 2 },
+  distText: { fontSize: 11, color: C.muted },
+  addText: { fontSize: 13, color: C.primary, fontWeight: '700' },
+  addedText: { fontSize: 12, color: '#22C55E', fontWeight: '700' },
+  manualInput: { borderWidth: 1, borderColor: C.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, fontSize: 14, color: C.text, backgroundColor: C.inputBg },
+  errorText: { marginTop: 10, padding: 10, borderRadius: 8, backgroundColor: '#FEE2E2', color: '#B91C1C', fontSize: 13, lineHeight: 19, borderWidth: 1, borderColor: '#FECACA' },
+  searchBtn: { backgroundColor: C.primary, paddingHorizontal: 16, borderRadius: 10, justifyContent: 'center', alignItems: 'center', minWidth: 60 },
+  searchBtnText: { color: '#fff', fontSize: 14, fontWeight: '700' },
   muted: { fontSize: 13, color: C.muted, lineHeight: 20 },
   pressed: { opacity: 0.85 },
+  retryBtn: { marginTop: 10, alignSelf: 'flex-start', paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10, backgroundColor: C.primary },
+  retryBtnText: { fontSize: 13, fontWeight: '700', color: '#fff' },
 });
