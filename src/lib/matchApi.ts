@@ -1,5 +1,4 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { distanceMeters } from './checkinApi';
 import { loadProfiles, type Profile } from './profileApi';
 
 export type Match = {
@@ -63,125 +62,52 @@ export type MatchDebugInfo = {
   insertErrors: string[];
 };
 
-/** 获取过去 N 天的起始 ISO 日期字符串（UTC） */
-function daysAgoISO(n: number): string {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() - n);
-  return d.toISOString();
-}
-
 /**
- * 触发匹配：
- *   - 过去 7 天内，双方都在 500m 内对「计划地点」打过卡（plan_location_id 非空）
- *   - 只考虑对方 visibility != 'hidden' 的用户
- *   - 当前用户也必须 visibility != 'hidden'，否则直接跳过
- *   - 返回诊断信息 + 这次"新"建的匹配的对方 id（用于弹窗）
+ * 触发匹配（v2 / 服务端实现）：
+ *
+ * 旧实现（v1 / 客户端 O(N×M)）：
+ *   1) 客户端拉"全站今日 plan_location 打卡"——其他人坐标也被发到了客户端，**隐私差**
+ *   2) for me × for other 距离比较，全站量级一上来手机就废
+ *   3) 还得再拉 profiles 过滤隐身用户、再拉 matches 判重，前后 4 个查询串行
+ *
+ * 新实现（v2 / Postgres RPC）：
+ *   - 直接 supabase.rpc('rpc_trigger_match', { p_today })
+ *   - 服务端用 SECURITY DEFINER + auth.uid() 鉴权，只对当前用户操作
+ *   - 距离用手写 Haversine 在 SQL 里一次性算完，**不向客户端泄露任何陌生人坐标**
+ *   - 返回值结构与旧 MatchDebugInfo 完全一致，所以调用方 0 改动
+ *
+ * 注意：userId 参数保留只是为了不破坏外部签名；真正的 user 由服务端 auth.uid() 决定，
+ *       传一个错的 userId 在服务端会被自动忽略。
  */
 export async function triggerMatching(
   supabase: SupabaseClient,
   userId: string,
   today: string,
 ): Promise<MatchDebugInfo> {
-  const debug: MatchDebugInfo = {
+  void userId; // 占位避免 unused 警告；实际由服务端 auth.uid() 决定
+  const empty: MatchDebugInfo = {
     myCount: 0, othersCount: 0, matchedUsers: 0, inserted: 0,
     newlyCreated: [], reunited: [], insertErrors: [],
   };
 
-  // 0. 我是否隐身？
-  const { data: me } = await supabase
-    .from('profiles').select('visibility').eq('id', userId).maybeSingle();
-  if (me?.visibility === 'hidden') {
-    console.log('[match] 我处于隐身模式，不参与匹配');
-    return debug;
+  const { data, error } = await supabase.rpc('rpc_trigger_match', { p_today: today });
+  if (error) {
+    console.warn('[match] rpc_trigger_match 失败', error);
+    return { ...empty, insertErrors: [error.message || '调用失败'] };
   }
+  if (!data || typeof data !== 'object') return empty;
 
-  // 匹配窗口：仅"今天"（UTC 0 点之后），不再用过去 7 天。
-  // 共同足迹（loadMatchTimeline）继续用 7 天，所以匹配收紧不影响"我俩去过的相同地方"展示。
-  const todayStartISO = `${today}T00:00:00.000Z`;
-
-  // 1. 查当前用户「今天的计划地点打卡」
-  const { data: myCheckins, error: myErr } = await supabase
-    .from('checkins')
-    .select('lat, lng, plan_location_id, place_name, checked_at')
-    .eq('user_id', userId)
-    .not('plan_location_id', 'is', null)
-    .gte('checked_at', todayStartISO);
-  debug.myCount = myCheckins?.length || 0;
-  debug.myErr = myErr?.message;
-  console.log('[match] myCheckins', { count: debug.myCount, err: debug.myErr, window: 'today' });
-  if (!myCheckins?.length) return debug;
-
-  // 2. 查其他人「今天的计划地点打卡」
-  const { data: othersCheckins, error: othersErr } = await supabase
-    .from('checkins')
-    .select('user_id, lat, lng, plan_location_id, place_name, checked_at')
-    .neq('user_id', userId)
-    .not('plan_location_id', 'is', null)
-    .gte('checked_at', todayStartISO);
-  debug.othersCount = othersCheckins?.length || 0;
-  debug.othersErr = othersErr?.message;
-  console.log('[match] othersCheckins', { count: debug.othersCount, err: debug.othersErr });
-  if (!othersCheckins?.length) return debug;
-
-  // 3. 与我 500m 内打过同类计划地点的用户
-  const matchedUserIds = new Set<string>();
-  for (const mine of myCheckins) {
-    for (const other of othersCheckins) {
-      const dist = distanceMeters(mine.lat, mine.lng, other.lat, other.lng);
-      if (dist < 500) matchedUserIds.add(other.user_id);
-    }
-  }
-  debug.matchedUsers = matchedUserIds.size;
-  console.log('[match] matched user count:', matchedUserIds.size, [...matchedUserIds]);
-  if (!matchedUserIds.size) return debug;
-
-  // 3.5 过滤掉隐身用户
-  const userIds = [...matchedUserIds];
-  const { data: visProfiles } = await supabase
-    .from('profiles').select('id, visibility').in('id', userIds);
-  const hiddenSet = new Set((visProfiles || []).filter((p) => p.visibility === 'hidden').map((p) => p.id));
-  const visibleIds = userIds.filter((id) => !hiddenSet.has(id));
-
-  // 4. 查已存在的 matches。两个用途：
-  //    a) (ua, ub, today) 已经存在 → 今天就不再算"新创建"
-  //    b) (ua, ub, ANY_date) 在历史里出现过（不限 today）→ 标记为"再次相遇"，UI 弹温和提示
-  const { data: existing } = await supabase
-    .from('matches')
-    .select('id, user_a, user_b, match_date')
-    .or(`user_a.eq.${userId},user_b.eq.${userId}`);
-  const existingTodayKey = new Set((existing || []).map((m) => {
-    const pair = [m.user_a, m.user_b].sort().join('_');
-    return `${pair}_${m.match_date}`;
-  }));
-  /** 历史上"任何日期"和我匹配过的对方 user_id（不限今天） */
-  const historyOtherIds = new Set(
-    (existing || []).map((m) => (m.user_a === userId ? m.user_b : m.user_a)),
-  );
-
-  for (const otherId of visibleIds) {
-    const [ua, ub] = userId < otherId ? [userId, otherId] : [otherId, userId];
-    const key = `${[ua, ub].sort().join('_')}_${today}`;
-    const alreadyExists = existingTodayKey.has(key);
-
-    const { error: upErr } = await supabase
-      .from('matches')
-      .upsert(
-        { user_a: ua, user_b: ub, match_date: today, initiated_by: userId },
-        { onConflict: 'user_a,user_b,match_date', ignoreDuplicates: true },
-      );
-    if (upErr) {
-      debug.insertErrors.push(upErr.message);
-      console.warn('[match] upsert 失败', { ua, ub, error: upErr.message });
-    } else {
-      debug.inserted += 1;
-      if (!alreadyExists) {
-        debug.newlyCreated.push(otherId);
-        // 历史上和这个人有过任意日期的 match → 标记为"再次相遇"
-        if (historyOtherIds.has(otherId)) debug.reunited.push(otherId);
-      }
-    }
-  }
-  return debug;
+  // 服务端返回 jsonb，supabase-js 已自动 parse 为对象
+  const d = data as Record<string, unknown>;
+  return {
+    myCount: Number(d.myCount) || 0,
+    othersCount: Number(d.othersCount) || 0,
+    matchedUsers: Number(d.matchedUsers) || 0,
+    inserted: Number(d.inserted) || 0,
+    newlyCreated: Array.isArray(d.newlyCreated) ? (d.newlyCreated as string[]) : [],
+    reunited: Array.isArray(d.reunited) ? (d.reunited as string[]) : [],
+    insertErrors: Array.isArray(d.insertErrors) ? (d.insertErrors as string[]) : [],
+  };
 }
 
 /** 加载当前用户的所有匹配（带对方 profile、未读数、最后一条消息） */
@@ -242,41 +168,28 @@ export async function loadMyMatches(
   return { matches, error: null };
 }
 
-/** 统计当前用户"所有匹配"中的未读总数（首页红点专用，比 loadMyMatches 轻 3-4 倍） */
+/**
+ * 统计当前用户"所有匹配"中的未读总数（首页红点专用）。
+ *
+ * v1（已淘汰）：先拉 matches.id 列表 → 再拉 match_reads + messages，
+ *               客户端把"对方发的 + 比 last_read_at 新"的逐条 count，
+ *               match 多了或消息多了流量直接爆。
+ * v2（当前）  ：一行 SQL 在数据库内部 join 完直接 count，HTTP 1 次往返、流量几个字节。
+ *
+ * userId 参数保留只是为了不破坏外部签名（真正的 user 由服务端 auth.uid() 决定）。
+ */
 export async function loadTotalUnread(
   supabase: SupabaseClient,
   userId: string,
 ): Promise<number> {
-  const { data: matches } = await supabase
-    .from('matches')
-    .select('id')
-    .or(`user_a.eq.${userId},user_b.eq.${userId}`);
-  if (!matches?.length) return 0;
-
-  const matchIds = matches.map((m: any) => m.id);
-
-  const [readsRes, msgsRes] = await Promise.all([
-    supabase
-      .from('match_reads')
-      .select('match_id, last_read_at')
-      .eq('user_id', userId)
-      .in('match_id', matchIds),
-    supabase
-      .from('messages')
-      .select('match_id, sender_id, created_at')
-      .in('match_id', matchIds)
-      .neq('sender_id', userId),
-  ]);
-
-  const lastReadMap: Record<string, string> = {};
-  for (const r of readsRes.data || []) lastReadMap[r.match_id] = r.last_read_at;
-
-  let total = 0;
-  for (const m of msgsRes.data || []) {
-    const lr = lastReadMap[m.match_id];
-    if (!lr || new Date(m.created_at) > new Date(lr)) total++;
+  void userId;
+  const { data, error } = await supabase.rpc('rpc_total_unread');
+  if (error) {
+    console.warn('[match] rpc_total_unread 失败', error);
+    return 0;
   }
-  return total;
+  // bigint → JS number（实际场景下不会爆 2^53）
+  return Number(data) || 0;
 }
 
 /** 标记某个匹配已读（进入聊天时调用） */
@@ -290,66 +203,55 @@ export async function markMatchRead(
     .upsert({ match_id: matchId, user_id: userId, last_read_at: new Date().toISOString() }, { onConflict: 'match_id,user_id' });
 }
 
-/** 找出某个匹配里"双方都打过卡"的计划地点（用于匹配详情 timeline） */
 /**
  * 加载两人 7 天内的"共同去过的地方"。
  *
- * 旧实现的 bug：对每对 (我 checkin × TA checkin) 做距离 < 500m 比较，
- * 一个对方的 checkin 可能距离我多个不同地点都 < 500m，于是被展开成
- * "TA 在 RE GARDEN / 瑞幸 等多个地点都是同一时间打卡"的假象。
+ * v1（客户端聚合）：分别拉双方 7 天的 checkins → 客户端按 place_name 聚合 → 取交集 → 排序
+ * v2（当前 / RPC）：所有聚合在 SQL 里完成，只回最终结果行，省一半流量。
  *
- * 正确逻辑：先把双方的 checkins **按地点聚合（同一 place_name 取最近一次）**，
- * 再做交集。这样每个共同地点只出现一行，时间也是各自在该地点的最近一次打卡。
+ * 兼容旧 API：本函数仍按 { user_a, user_b } 签名传入；
+ *   服务端的 rpc_match_timeline 直接接收 match_id（更安全），
+ *   所以这里先按 (user_a, user_b) 反查 match.id 再调 RPC。
+ *   外部调用方的代码都拿得到 match.id（matches 表查出来都有），
+ *   下一轮重构可直接把签名改成 matchId 传入，省掉这次反查。
  */
 export async function loadMatchTimeline(
   supabase: SupabaseClient,
-  match: { user_a: string; user_b: string },
+  match: { user_a: string; user_b: string; id?: string },
 ): Promise<Array<{ place_name: string; lat: number; lng: number; my_at: string; their_at: string }>> {
-  const sevenDaysAgo = daysAgoISO(7);
-  const [aRes, bRes] = await Promise.all([
-    supabase.from('checkins').select('place_name, lat, lng, checked_at')
-      .eq('user_id', match.user_a).not('plan_location_id', 'is', null).gte('checked_at', sevenDaysAgo),
-    supabase.from('checkins').select('place_name, lat, lng, checked_at')
-      .eq('user_id', match.user_b).not('plan_location_id', 'is', null).gte('checked_at', sevenDaysAgo),
-  ]);
-
-  type Bucket = { place_name: string; lat: number; lng: number; latest: string };
-  const aggregateByPlace = (rows: Array<{ place_name: string; lat: number; lng: number; checked_at: string }> | null) => {
-    const map = new Map<string, Bucket>();
-    for (const r of rows || []) {
-      const key = (r.place_name || '').trim();
-      if (!key) continue;
-      const cur = map.get(key);
-      if (!cur || r.checked_at > cur.latest) {
-        map.set(key, { place_name: key, lat: r.lat, lng: r.lng, latest: r.checked_at });
-      }
-    }
-    return map;
-  };
-
-  const myByPlace = aggregateByPlace(aRes.data);
-  const theirByPlace = aggregateByPlace(bRes.data);
-
-  // 取共同 place_name；每个地点用各自的最新一次时间
-  const pairs: Array<{ place_name: string; lat: number; lng: number; my_at: string; their_at: string }> = [];
-  for (const [name, mine] of myByPlace) {
-    const theirs = theirByPlace.get(name);
-    if (!theirs) continue;
-    pairs.push({
-      place_name: name,
-      lat: mine.lat,
-      lng: mine.lng,
-      my_at: mine.latest,
-      their_at: theirs.latest,
-    });
+  let matchId = match.id;
+  if (!matchId) {
+    // 兼容老调用方：用 (user_a, user_b) 反查 match.id
+    const [ua, ub] = match.user_a < match.user_b
+      ? [match.user_a, match.user_b]
+      : [match.user_b, match.user_a];
+    const { data: row } = await supabase
+      .from('matches')
+      .select('id')
+      .eq('user_a', ua).eq('user_b', ub)
+      .order('match_date', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    matchId = row?.id;
   }
-  // 按"我俩中较新的那一次"倒序排，最近的共同去过的排最上面
-  pairs.sort((a, b) => {
-    const ax = a.my_at > a.their_at ? a.my_at : a.their_at;
-    const bx = b.my_at > b.their_at ? b.my_at : b.their_at;
-    return bx.localeCompare(ax);
-  });
-  return pairs;
+  if (!matchId) return [];
+
+  const { data, error } = await supabase.rpc('rpc_match_timeline', { p_match_id: matchId });
+  if (error) {
+    console.warn('[match] rpc_match_timeline 失败', error);
+    return [];
+  }
+  // RPC 返回 setof rows；列名 snake_case 直接和 TS 类型对齐
+  // timestamptz → 字符串（Supabase 默认 ISO 8601 with timezone）
+  return ((data || []) as Array<{
+    place_name: string; lat: number; lng: number; my_at: string; their_at: string;
+  }>).map((r) => ({
+    place_name: r.place_name,
+    lat: Number(r.lat),
+    lng: Number(r.lng),
+    my_at: r.my_at,
+    their_at: r.their_at,
+  }));
 }
 
 /** 加载某个匹配的消息（带头像和昵称） */

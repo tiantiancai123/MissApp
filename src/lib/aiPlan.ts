@@ -1,124 +1,88 @@
-import { DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL } from './aiConfig';
+import { supabase } from './supabase';
 import { generateDayOutPlan } from './dayOutPlan';
 import { logDebug } from './debugLog';
 
+/**
+ * AI 一键生成今日出游计划。
+ *
+ * 客户端 → Edge Function `ai-plan` → DeepSeek。
+ *
+ * 历史变更：
+ *   v1（已淘汰）：客户端直连 DeepSeek，DEEPSEEK_API_KEY 写在 src/lib/aiConfig.ts，
+ *                 反编译 APK 就能拿到 key，存在被刷爆的风险。
+ *   v2（当前）  ：调用 supabase.functions.invoke('ai-plan')，key 完全在服务端，
+ *                 客户端只持有用户 JWT，无法直接调上游 API。
+ *                 服务端调用失败时仍走本地 generateDayOutPlan() 兜底，
+ *                 让"无 AI 体验"和"AI 体验"无缝降级。
+ */
 export type AiPlanResult = {
   steps: string[];
-  /** ai = 真的调 AI 生成；fallback = 没配 key 或调用失败，回退到规则随机 */
+  /** ai = Edge Function 真的调通了 DeepSeek；fallback = 调用失败/超时/无 key，回退规则随机 */
   source: 'ai' | 'fallback';
-  /** 调用失败时的错误信息（仅 fallback 时有） */
+  /** 仅 fallback 时有 */
   error?: string;
 };
 
-const SYSTEM_PROMPT = `你是「治愈系生活博主」，擅长给独自出门玩的人写"今日出游计划"。
-
-# 严格要求
-1. 输出 5–7 条步骤，每条独立，依次执行。
-2. 风格：温暖、不说教、可执行、避免商业感、避免英文与表情符号过多。
-3. 内容覆盖：
-   - 1 条穿搭/状态建议（如幸运色、是否化妆/扎头发）
-   - 2–3 条主活动（户外散步/登小山/逛街区/看展/书店/公园 等）
-   - 1 条用餐安排（**不写具体店名**，用"搜你想吃的品类，按列表第 N 家"等随机规则代替）
-   - 1 条小亮点 / 一日收尾
-4. 每条 30–80 个汉字，控制好节奏。
-5. 不要出现"第一步""第二步"等编号字眼，每条本身就是独立行。
-6. **必须严格输出 JSON**，格式：{"steps": ["...", "...", ...]}，除此外不要有任何多余文字。
-
-# 用户的输入会描述：心情、天气、可用时长、想做的事 等。
-# 根据用户输入个性化生成，但不能离题：始终是"独自一日小出游"的安排。`;
-
-/**
- * 用 AI 生成一份今日出游计划。
- *
- * 调用流程：
- *   1) 没配 DEEPSEEK_API_KEY → 直接走规则随机（fallback）
- *   2) 调 DeepSeek Chat Completions API（30 秒超时）
- *   3) 解析 JSON.steps 数组成功 → 返回 AI 结果
- *   4) 任何失败（网络、限流、解析、内容不合规）→ 回退规则随机，UI 用户无感
- */
 export async function generateAiPlan(userInput: string): Promise<AiPlanResult> {
-  const trimmedInput = (userInput || '').trim();
+  const trimmed = (userInput || '').trim();
+  logDebug('ai:start', { len: trimmed.length });
 
-  if (!DEEPSEEK_API_KEY) {
-    logDebug('ai:no-key');
-    return { steps: generateDayOutPlan(), source: 'fallback', error: 'AI key 未配置' };
-  }
-
-  const userPrompt = trimmedInput
-    ? `用户描述：${trimmedInput}\n\n请基于以上描述，生成今日出游计划。`
-    : `用户没有特别描述，请生成一份适合今天的随机风格的"独自小出游"计划。`;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30_000);
   try {
-    logDebug('ai:start', { len: trimmedInput.length });
-    const res = await fetch(`${DEEPSEEK_BASE_URL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${DEEPSEEK_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: DEEPSEEK_MODEL,
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt },
-        ],
-        temperature: 0.85,
-        max_tokens: 800,
-        response_format: { type: 'json_object' },
-      }),
-      signal: controller.signal,
+    // supabase-js 会自动把当前 session 的 access_token 拼到 Authorization header
+    const { data, error } = await supabase.functions.invoke('ai-plan', {
+      body: { input: trimmed },
     });
 
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      logDebug('ai:http-err', { status: res.status, body: txt.slice(0, 200) });
-      // DeepSeek 把"账户余额不足"返回成 402 而不是常见的 401，这里特殊处理一下，给用户清楚的指引
-      let friendly: string;
-      if (res.status === 402) friendly = 'DeepSeek 账户余额不足，请去 platform.deepseek.com 充值';
-      else if (res.status === 401) friendly = 'AI Key 无效，请检查 aiConfig.ts 里的 DEEPSEEK_API_KEY';
-      else if (res.status === 429) friendly = 'AI 调用过于频繁，稍后再试';
-      else if (res.status >= 500) friendly = 'AI 服务暂时不可用（HTTP ' + res.status + '）';
-      else friendly = 'HTTP ' + res.status;
-      return { steps: generateDayOutPlan(), source: 'fallback', error: friendly };
+    // 1) 网络/HTTP 层错误（FunctionsHttpError / FunctionsRelayError / FunctionsFetchError）
+    //    invoke() 把所有非 2xx 都包成 error 抛回来，data 就拿不到了
+    if (error) {
+      logDebug('ai:invoke-err', { name: error.name, msg: error.message });
+      // 502 时 Edge Function 还是会返回 JSON body，supabase-js 把它附在 error.context 上
+      const ctx = (error as { context?: { body?: string } }).context;
+      let serverMsg = '';
+      if (ctx?.body) {
+        try {
+          const j = JSON.parse(ctx.body);
+          serverMsg = j?.error || '';
+        } catch { /* 忽略解析失败 */ }
+      }
+      return {
+        steps: generateDayOutPlan(),
+        source: 'fallback',
+        error: serverMsg || error.message || 'AI 调用失败',
+      };
     }
 
-    const json = await res.json();
-    const content = json?.choices?.[0]?.message?.content || '{}';
-    let parsed: any;
-    try {
-      parsed = JSON.parse(content);
-    } catch {
-      logDebug('ai:bad-json', content.slice(0, 200));
-      return { steps: generateDayOutPlan(), source: 'fallback', error: 'AI 返回的不是合法 JSON' };
+    // 2) 业务层错误：HTTP 200 但 data.error 有值（按目前 Edge Function 实现这种分支不会走到，
+    //    但保留兜底，万一以后 Edge Function 行为变了，这里也不会炸）
+    if (data?.error) {
+      logDebug('ai:server-err', { msg: data.error });
+      return { steps: generateDayOutPlan(), source: 'fallback', error: data.error };
     }
 
-    if (!Array.isArray(parsed?.steps) || parsed.steps.length === 0) {
-      logDebug('ai:empty-steps');
-      return { steps: generateDayOutPlan(), source: 'fallback', error: 'AI 返回的 steps 为空' };
-    }
-
-    const steps = parsed.steps.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 8);
+    // 3) 正常路径
+    const steps = Array.isArray(data?.steps)
+      ? data.steps.map((s: unknown) => String(s).trim()).filter(Boolean).slice(0, 8)
+      : [];
     if (steps.length === 0) {
-      return { steps: generateDayOutPlan(), source: 'fallback', error: 'AI 返回的 steps 全是空字符串' };
+      return { steps: generateDayOutPlan(), source: 'fallback', error: 'AI 返回的 steps 为空' };
     }
     logDebug('ai:ok', { steps: steps.length });
     return { steps, source: 'ai' };
-  } catch (e: any) {
-    const aborted = e?.name === 'AbortError';
-    logDebug('ai:err', { aborted, msg: e?.message || String(e) });
-    return {
-      steps: generateDayOutPlan(),
-      source: 'fallback',
-      error: aborted ? 'AI 请求超时（30s）' : (e?.message || String(e)),
-    };
-  } finally {
-    clearTimeout(timer);
+  } catch (e: unknown) {
+    const msg = (e as Error)?.message || String(e);
+    logDebug('ai:err', { msg });
+    return { steps: generateDayOutPlan(), source: 'fallback', error: msg };
   }
 }
 
-/** UI 可用：判断是否配置了 AI key（决定按钮文案） */
+/**
+ * 是否启用 AI 入口（决定 UI 是否显示"AI 一键生成"按钮）。
+ *
+ * 现在 key 在服务端，客户端无法判断"管理员有没有配 key"。
+ * 这里直接返回 true：服务端真没配 key 时，调用会拿到 503 + 友好错误并自动 fallback，
+ * 用户只是看到"AI 没用上，给你来一份随机的"的提示，体验不差。
+ */
 export function isAiConfigured(): boolean {
-  return Boolean(DEEPSEEK_API_KEY);
+  return true;
 }

@@ -4,3 +4,15 @@ node_modules/
 .env
 .vscode/
 .DS_Store
+
+# 本地构建产物
+*.apk
+*.aab
+
+# Supabase CLI 本地缓存（含 access token / project ref 等敏感信息，不入库）
+supabase/.temp/
+supabase/.branches/
+
+# Edge Functions 本地环境变量（如果以后用 supabase functions serve 调试）
+supabase/functions/**/.env*
+

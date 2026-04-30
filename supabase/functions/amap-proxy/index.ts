@@ -1,0 +1,335 @@
+// supabase/functions/amap-proxy/index.ts
+//
+// 把客户端 src/lib/amapApi.ts 里"用 AMAP_WEB_KEY 直连高德 REST API"的逻辑搬到服务端。
+//
+// 一个函数包 4 个 action（部署一次、共用一个 KEY、客户端调用统一）：
+//   { action: 'search-places',  keyword, city? }
+//   { action: 'search-nearby',  lat, lng, types, radiusMeters?, count? }
+//   { action: 'regeo',          lat, lng }
+//   { action: 'ip-locate',      ip? }                ← ip 可选，省略则取请求端公网 IP
+//
+// 部署：
+//   supabase secrets set AMAP_WEB_KEY=20504c68051b8ace08c1d5aaa12914cd
+//   supabase functions deploy amap-proxy
+//
+// 客户端调用：
+//   const { data, error } = await supabase.functions.invoke('amap-proxy', {
+//     body: { action: 'search-places', keyword: '咖啡', city: '北京' },
+//   });
+//
+// 安全收益：
+//   - APP 反编译再也拿不到 AMAP_WEB_KEY，第三方刷你高德配额 / 让你被封号的风险消失
+//   - 服务端可以加日志、限频、缓存（后续优化）
+//   - WebView 用的 AMAP_JS_KEY 仍留在客户端（HTML 里必须能拿到才能渲染地图），
+//     这是高德 JS 类 KEY 的固有限制，靠高德后台"包名+SHA1"白名单兜底，不要混淆。
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+  });
+}
+
+// ---------- 通用 ----------
+
+type AmapPoi = {
+  id: string;
+  name: string;
+  address: string;
+  location: string;
+  lat: number;
+  lng: number;
+};
+
+type AmapSearchResult = {
+  pois: AmapPoi[];
+  errorCode?: string;
+  errorMsg?: string;
+};
+
+function mapPois(raw: unknown[]): AmapPoi[] {
+  return (raw || [])
+    .filter((p): p is { name?: string; address?: string; location: string; id?: string } =>
+      !!p && typeof (p as { location?: unknown }).location === 'string' &&
+      ((p as { location: string }).location).includes(','),
+    )
+    .map((p) => {
+      const [lng, lat] = p.location.split(',').map(Number);
+      return {
+        id: p.id ?? `${p.location}-${p.name}`,
+        name: p.name || '未命名地点',
+        address: p.address || '',
+        location: p.location,
+        lat,
+        lng,
+      };
+    });
+}
+
+function readableAmapError(infocode?: string, info?: string): string {
+  if (!infocode) return info || '未知错误';
+  const map: Record<string, string> = {
+    '10001': 'KEY 不正确（管理员需检查 AMAP_WEB_KEY 是否为"Web 服务"类型）',
+    '10003': '访问过于频繁（QPS 超限，稍后再试）',
+    '10004': '单位时间内访问超限（每日配额用完）',
+    '10005': 'IP 未授权（Web 服务 Key 的白名单不包含当前 IP）',
+    '10008': '设备与 KEY 不匹配（需填 Web 服务 KEY，不是 Android SDK KEY）',
+    '10009': 'KEY 与包名/密钥校验不过',
+    '10012': '权限不足（Key 未开通"Web 服务"能力，去控制台开启）',
+    '10013': 'KEY 已被删除/禁用',
+    '20003': '查询信息不存在（附近这个类目暂无结果）',
+    'USERKEY_PLAT_NOMATCH': 'KEY 类型与接口不匹配（请使用"Web 服务 KEY"）',
+  };
+  return map[infocode] || `${info || '未知'}（infocode=${infocode}）`;
+}
+
+async function fetchWithTimeout(url: string, timeoutMs = 7000): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- 4 个 action 的具体实现 ----------
+
+async function searchPlaces(key: string, params: { keyword: string; city?: string }): Promise<AmapSearchResult> {
+  const keyword = String(params.keyword || '').trim();
+  if (!keyword) return { pois: [] };
+  const qs = new URLSearchParams({
+    key, keywords: keyword, city: params.city || '',
+    output: 'JSON', offset: '20',
+  });
+  try {
+    const res = await fetchWithTimeout(`https://restapi.amap.com/v3/place/text?${qs}`, 7000);
+    const json = await res.json();
+    if (json.status !== '1') {
+      return { pois: [], errorCode: json.infocode, errorMsg: readableAmapError(json.infocode, json.info) };
+    }
+    return { pois: mapPois(json.pois) };
+  } catch (e) {
+    const aborted = (e as { name?: string })?.name === 'AbortError';
+    return { pois: [], errorMsg: aborted ? '请求超时，请重试' : '网络请求失败' };
+  }
+}
+
+const TYPE_TO_KEYWORD: Record<string, string> = {
+  '050500': '咖啡', '110101': '公园', '140700': '书店', '140200': '美术馆',
+  '050000': '餐饮', '110000': '景点', '080601': '电影院', '060100': '商场', '080000': '运动',
+};
+
+async function searchNearby(
+  key: string,
+  params: { lat: number; lng: number; types: string; radiusMeters?: number; count?: number },
+): Promise<AmapSearchResult> {
+  const { lat, lng, types } = params;
+  const radiusMeters = params.radiusMeters ?? 10000;
+  const count = params.count ?? 10;
+  const isRealError = (r: AmapSearchResult) =>
+    !!r.errorCode && r.errorCode !== '20003' && r.errorCode !== '10044';
+
+  async function aroundCall(extra: Record<string, string>): Promise<AmapSearchResult> {
+    const qs = new URLSearchParams({
+      key, location: `${lng},${lat}`, radius: String(radiusMeters),
+      output: 'JSON', offset: String(count), extensions: 'base', ...extra,
+    });
+    try {
+      const res = await fetchWithTimeout(`https://restapi.amap.com/v3/place/around?${qs}`, 7000);
+      const json = await res.json();
+      if (json.status !== '1') {
+        return { pois: [], errorCode: json.infocode, errorMsg: readableAmapError(json.infocode, json.info) };
+      }
+      return { pois: mapPois(json.pois) };
+    } catch (e) {
+      const aborted = (e as { name?: string })?.name === 'AbortError';
+      return { pois: [], errorMsg: aborted ? '请求超时，请重试' : '网络请求失败' };
+    }
+  }
+
+  async function textCall(keyword: string, useLocation: boolean): Promise<AmapSearchResult> {
+    const p: Record<string, string> = {
+      key, keywords: keyword, output: 'JSON',
+      offset: String(count), extensions: 'base',
+    };
+    if (useLocation) {
+      p.location = `${lng},${lat}`;
+      p.sortrule = 'distance';
+    }
+    try {
+      const res = await fetchWithTimeout(`https://restapi.amap.com/v3/place/text?${new URLSearchParams(p)}`, 7000);
+      const json = await res.json();
+      if (json.status !== '1') {
+        return { pois: [], errorCode: json.infocode, errorMsg: readableAmapError(json.infocode, json.info) };
+      }
+      return { pois: mapPois(json.pois) };
+    } catch (e) {
+      const aborted = (e as { name?: string })?.name === 'AbortError';
+      return { pois: [], errorMsg: aborted ? '请求超时，请重试' : '网络请求失败' };
+    }
+  }
+
+  // 与 src/lib/amapApi.ts 完全相同的 5 级 fallback
+  const r1 = await aroundCall({ types, sortrule: 'weight' });
+  if (r1.pois.length > 0) return r1;
+  if (isRealError(r1)) return r1;
+
+  const r2 = await aroundCall({ types, sortrule: 'distance' });
+  if (r2.pois.length > 0) return r2;
+  if (isRealError(r2)) return r2;
+
+  const kw = TYPE_TO_KEYWORD[types];
+  if (kw) {
+    const r3 = await aroundCall({ keywords: kw, sortrule: 'distance' });
+    if (r3.pois.length > 0) return r3;
+    if (isRealError(r3)) return r3;
+
+    const r4 = await textCall(kw, true);
+    if (r4.pois.length > 0) return r4;
+    if (isRealError(r4)) return r4;
+
+    const r5 = await textCall(kw, false);
+    return r5;
+  }
+  return r2;
+}
+
+type RegeoResult = {
+  address: string;
+  name: string;
+  city: string;
+  cityCode: string;
+  province: string;
+  district: string;
+};
+
+async function reverseGeocode(key: string, params: { lat: number; lng: number }): Promise<RegeoResult> {
+  const empty: RegeoResult = { address: '', name: '未知地点', city: '', cityCode: '', province: '', district: '' };
+  const qs = new URLSearchParams({
+    key, location: `${params.lng},${params.lat}`,
+    output: 'JSON', extensions: 'base',
+  });
+  try {
+    const res = await fetchWithTimeout(`https://restapi.amap.com/v3/geocode/regeo?${qs}`, 7000);
+    const json = await res.json();
+    if (json.status !== '1') return empty;
+    const info = json.regeocode?.addressComponent || {};
+    const formatted: string = json.regeocode?.formatted_address || '未知地点';
+    const name: string = info.poi || info.township || formatted.slice(-10);
+    const cityRaw = typeof info.city === 'string' ? info.city : '';
+    const provinceRaw = typeof info.province === 'string' ? info.province : '';
+    const districtRaw = typeof info.district === 'string' ? info.district : '';
+    const cityCodeRaw = typeof info.citycode === 'string' ? info.citycode : '';
+    return {
+      address: formatted,
+      name,
+      city: cityRaw || provinceRaw,
+      cityCode: cityCodeRaw,
+      province: provinceRaw,
+      district: districtRaw,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function ipLocate(
+  key: string,
+  ip: string | undefined,
+): Promise<{ lat: number; lng: number; city: string } | null> {
+  // 服务端调用时 IP 是 Edge Function 所在的服务器 IP，跟用户手机不一样。
+  // 所以一定要把客户端 IP 透传给高德（高德支持 ip 参数）。
+  const qs = new URLSearchParams({ key, output: 'JSON' });
+  if (ip) qs.set('ip', ip);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const res = await fetch(`https://restapi.amap.com/v3/ip?${qs}`, { signal: ctrl.signal });
+    const json = await res.json();
+    if (json.status !== '1' || typeof json.rectangle !== 'string' || !json.rectangle) return null;
+    const parts = json.rectangle.split(';');
+    if (parts.length !== 2) return null;
+    const [lng1, lat1] = parts[0].split(',').map(Number);
+    const [lng2, lat2] = parts[1].split(',').map(Number);
+    if ([lng1, lat1, lng2, lat2].some((n) => !Number.isFinite(n))) return null;
+    return {
+      lat: (lat1 + lat2) / 2,
+      lng: (lng1 + lng2) / 2,
+      city: typeof json.city === 'string' ? json.city : '',
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- HTTP 入口 ----------
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
+  if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405);
+
+  const apiKey = Deno.env.get('AMAP_WEB_KEY');
+  if (!apiKey) {
+    return jsonResponse({ error: 'AMap 服务未配置（管理员未设置 AMAP_WEB_KEY）' }, 503);
+  }
+
+  let body: { action?: string; [k: string]: unknown };
+  try {
+    body = await req.json();
+  } catch {
+    return jsonResponse({ error: '请求 body 必须是 JSON' }, 400);
+  }
+
+  const action = String(body.action || '');
+  try {
+    switch (action) {
+      case 'search-places': {
+        const r = await searchPlaces(apiKey, {
+          keyword: String(body.keyword ?? ''),
+          city: typeof body.city === 'string' ? body.city : '',
+        });
+        return jsonResponse(r);
+      }
+      case 'search-nearby': {
+        const r = await searchNearby(apiKey, {
+          lat: Number(body.lat),
+          lng: Number(body.lng),
+          types: String(body.types ?? ''),
+          radiusMeters: typeof body.radiusMeters === 'number' ? body.radiusMeters : undefined,
+          count: typeof body.count === 'number' ? body.count : undefined,
+        });
+        return jsonResponse(r);
+      }
+      case 'regeo': {
+        const r = await reverseGeocode(apiKey, {
+          lat: Number(body.lat),
+          lng: Number(body.lng),
+        });
+        return jsonResponse(r);
+      }
+      case 'ip-locate': {
+        // 优先用客户端传过来的 ip；否则取请求 header 里的真实 IP（被 Supabase 转发过来的）
+        const headerIp =
+          req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+          req.headers.get('cf-connecting-ip') ||
+          undefined;
+        const ip = (typeof body.ip === 'string' && body.ip) ? body.ip : headerIp;
+        const r = await ipLocate(apiKey, ip);
+        return jsonResponse(r);
+      }
+      default:
+        return jsonResponse({ error: `未知 action: ${action}` }, 400);
+    }
+  } catch (e) {
+    return jsonResponse({ error: (e as Error)?.message || String(e) }, 500);
+  }
+});

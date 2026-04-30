@@ -1,5 +1,19 @@
-// ⚠️ 去 https://lbs.amap.com/ 注册，创建应用后把 Key 填到这里
-// Web服务Key：用于 REST 接口（地点搜索、逆地理编码）
-export const AMAP_WEB_KEY = '20504c68051b8ace08c1d5aaa12914cd';
-// JS API Key：用于 WebView 地图显示
+/**
+ * 高德 KEY 客户端配置。
+ *
+ * AMAP_WEB_KEY 已迁移到 Supabase Edge Function `amap-proxy` 的环境变量里。
+ * 客户端任何 REST 调用（地点搜索、逆地理、IP 定位）都通过该 Function 代理，
+ * 不再持有 Web 服务 KEY。
+ *
+ * AMAP_JS_KEY 仍留在客户端 —— 这是高德 JS API（webapi.amap.com/maps）
+ * 渲染地图必须暴露的 KEY，没法藏。安全靠高德后台为该 KEY 配置:
+ *   - 应用名 + 包名（com.xxx.missapp）
+ *   - SHA1 指纹（你 release/debug 签名的指纹）
+ * 第三方拿到这个 KEY 也调不动（包名/签名对不上会被高德直接拒绝）。
+ *
+ * 强烈建议：去高德开放平台为该 JS KEY 设置严格的"安全域名 / 包名"白名单。
+ *   https://console.amap.com/dev/key/app
+ */
+
+/** 高德 JS API KEY（用于 WebView 内 <script src="webapi.amap.com/maps?key=..."> 渲染地图） */
 export const AMAP_JS_KEY = 'Yb56fd9f859736d0d2861d8edd93a2be7';

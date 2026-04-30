@@ -1,5 +1,22 @@
-import { AMAP_WEB_KEY, AMAP_JS_KEY } from './amapConfig';
+import { AMAP_JS_KEY } from './amapConfig';
+import { supabase } from './supabase';
 import { logDebug } from './debugLog';
+
+/**
+ * 高德 Web 服务 API 客户端封装。
+ *
+ * 历史变更：
+ *   v1（已淘汰）：直接 fetch https://restapi.amap.com，AMAP_WEB_KEY 写死在 amapConfig.ts。
+ *                 反编译 APK 即可拿到 KEY，被刷爆配额 / 被高德封号风险高。
+ *   v2（当前）  ：所有调用统一走 Supabase Edge Function `amap-proxy`，
+ *                 KEY 仅存在 Edge Function 的环境变量里，客户端永远碰不到。
+ *
+ *   仅 AMAP_JS_KEY 仍在客户端：
+ *     - 它只用于 WebView HTML 里 <script src="webapi.amap.com/maps?key=..."> 渲染地图，
+ *       天然必须暴露才能跑（这是高德 JS 类 KEY 的固有限制）；
+ *     - 安全靠高德后台为该 KEY 配置"包名 + SHA1 指纹白名单"兜底。
+ *     - 因此本模块仍 import AMAP_JS_KEY 给 buildMapHtml() 用，但 REST 调用一律走代理。
+ */
 
 export type AmapPoi = {
   id: string;
@@ -16,98 +33,43 @@ export type AmapSearchResult = {
   errorMsg?: string;
 };
 
-function mapPois(raw: any[]): AmapPoi[] {
-  return (raw || [])
-    .filter((p) => p && typeof p.location === 'string' && p.location.includes(','))
-    .map((p) => {
-      const [lng, lat] = (p.location as string).split(',').map(Number);
-      return {
-        id: p.id ?? `${p.location}-${p.name}`,
-        name: p.name || '未命名地点',
-        address: p.address || '',
-        location: p.location,
-        lat,
-        lng,
-      };
-    });
-}
-
-/** 解读高德 infocode 为人话 */
-function readableAmapError(infocode?: string, info?: string): string {
-  if (!infocode) return info || '未知错误';
-  const map: Record<string, string> = {
-    '10001': 'KEY 不正确（检查 AMAP_WEB_KEY 是否为"Web 服务"类型）',
-    '10003': '访问过于频繁（QPS 超限，稍后再试）',
-    '10004': '单位时间内访问超限（每日配额用完）',
-    '10005': 'IP 未授权（Web 服务 Key 的白名单不包含当前 IP）',
-    '10008': '设备与 KEY 不匹配（你可能填了 Android SDK KEY，应填 Web 服务 KEY）',
-    '10009': 'KEY 与包名/密钥校验不过',
-    '10012': '权限不足（Key 未开通"Web 服务"能力，去控制台开启）',
-    '10013': 'KEY 已被删除/禁用',
-    '20003': '查询信息不存在（附近这个类目暂无结果）',
-    'USERKEY_PLAT_NOMATCH': 'KEY 类型与接口不匹配（请使用"Web 服务 KEY"）',
-  };
-  return map[infocode] || `${info || '未知'}（infocode=${infocode}）`;
-}
-
-/** 带超时的 fetch */
-async function fetchWithTimeout(url: string, timeoutMs = 7000): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+/**
+ * 调一次 amap-proxy Edge Function。
+ * 把 supabase.functions.invoke 的 4 种错误（Http/Relay/Fetch/业务）压平成统一形态返回，
+ * 上层就不用去判 error?.context 之类细节。
+ */
+async function callAmapProxy<T>(action: string, body: Record<string, unknown>): Promise<{ data: T | null; errorMsg?: string }> {
   try {
-    return await fetch(url, { signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
+    const { data, error } = await supabase.functions.invoke('amap-proxy', {
+      body: { action, ...body },
+    });
+    if (error) {
+      // 502 时 Edge Function 仍会回 JSON body，supabase-js 把它放在 error.context.body
+      const ctx = (error as { context?: { body?: string } }).context;
+      let serverMsg = '';
+      if (ctx?.body) {
+        try { serverMsg = JSON.parse(ctx.body)?.error || ''; } catch { /* ignore */ }
+      }
+      return { data: null, errorMsg: serverMsg || error.message || '调用 amap-proxy 失败' };
+    }
+    return { data: data as T };
+  } catch (e: unknown) {
+    return { data: null, errorMsg: (e as Error)?.message || String(e) };
   }
 }
 
 /** 关键字搜索 POI（地点） */
 export async function searchPlaces(keyword: string, city = ''): Promise<AmapSearchResult> {
   if (!keyword.trim()) return { pois: [] };
-  const params = new URLSearchParams({
-    key: AMAP_WEB_KEY,
-    keywords: keyword,
-    city,
-    output: 'JSON',
-    offset: '20',
-  });
-  try {
-    const res = await fetchWithTimeout(`https://restapi.amap.com/v3/place/text?${params}`, 7000);
-    const json = await res.json();
-    logDebug('amap:searchPlaces', { keyword, status: json.status, infocode: json.infocode, info: json.info, count: json.pois?.length });
-    if (json.status !== '1') {
-      return { pois: [], errorCode: json.infocode, errorMsg: readableAmapError(json.infocode, json.info) };
-    }
-    return { pois: mapPois(json.pois) };
-  } catch (e: any) {
-    const aborted = e?.name === 'AbortError';
-    logDebug('amap:searchPlaces:ERR', { aborted, msg: e?.message || String(e) });
-    return { pois: [], errorMsg: aborted ? '请求超时，请重试' : '网络请求失败，请检查网络连接' };
-  }
+  const { data, errorMsg } = await callAmapProxy<AmapSearchResult>('search-places', { keyword, city });
+  logDebug('amap:searchPlaces', { keyword, ok: !!data, count: data?.pois?.length, err: errorMsg });
+  if (errorMsg) return { pois: [], errorMsg };
+  return data || { pois: [] };
 }
 
-/** 关键字列表（中文）从 types 映射，用于 fallback 关键字搜索 */
-const TYPE_TO_KEYWORD: Record<string, string> = {
-  '050500': '咖啡',
-  '110101': '公园',
-  '140700': '书店',
-  '140200': '美术馆',
-  '050000': '餐饮',
-  '110000': '景点',
-  '080601': '电影院',
-  '060100': '商场',
-  '080000': '运动',
-};
-
 /**
- * 附近搜索（多级 fallback），"无结果"（20003）会继续下一级：
- *   1) place/around  ＋ types ＋ weight
- *   2) place/around  ＋ types ＋ distance
- *   3) place/around  ＋ keywords ＋ distance
- *   4) place/text    ＋ keywords ＋ location 参数（按距离，不限 radius）
- *   5) place/text    ＋ keywords 全国搜索（最后兜底）
- *
- * 只有"真错"（KEY/网络/QPS 等）才提前 return；单纯"无结果"继续。
+ * 附近搜索（多级 fallback 在服务端）
+ * @param types 高德 type code，如 '050500'
  */
 export async function searchNearby(
   lat: number,
@@ -116,93 +78,18 @@ export async function searchNearby(
   radiusMeters = 10000,
   count = 10,
 ): Promise<AmapSearchResult> {
-  const isRealError = (r: AmapSearchResult) =>
-    !!r.errorCode && r.errorCode !== '20003' && r.errorCode !== '10044';
-
-  async function aroundCall(extra: Record<string, string>): Promise<AmapSearchResult> {
-    const params = new URLSearchParams({
-      key: AMAP_WEB_KEY,
-      location: `${lng},${lat}`,
-      radius: String(radiusMeters),
-      output: 'JSON',
-      offset: String(count),
-      extensions: 'base',
-      ...extra,
-    });
-    try {
-      const res = await fetchWithTimeout(`https://restapi.amap.com/v3/place/around?${params}`, 7000);
-      const json = await res.json();
-      logDebug('amap:around', { loc: `${lng},${lat}`, r: radiusMeters, ...extra, status: json.status, infocode: json.infocode, count: json.pois?.length });
-      if (json.status !== '1') return { pois: [], errorCode: json.infocode, errorMsg: readableAmapError(json.infocode, json.info) };
-      return { pois: mapPois(json.pois) };
-    } catch (e: any) {
-      const aborted = e?.name === 'AbortError';
-      logDebug('amap:around:ERR', { aborted, msg: e?.message || String(e) });
-      return { pois: [], errorMsg: aborted ? '请求超时，请重试' : '网络请求失败，请检查网络连接' };
-    }
-  }
-
-  /** 用 place/text 在附近搜（高德文本搜索也支持 location 参数 + 距离排序） */
-  async function textCall(keyword: string, useLocation: boolean): Promise<AmapSearchResult> {
-    const params: Record<string, string> = {
-      key: AMAP_WEB_KEY,
-      keywords: keyword,
-      output: 'JSON',
-      offset: String(count),
-      extensions: 'base',
-    };
-    if (useLocation) {
-      params.location = `${lng},${lat}`;
-      params.sortrule = 'distance';
-    }
-    try {
-      const res = await fetchWithTimeout(`https://restapi.amap.com/v3/place/text?${new URLSearchParams(params)}`, 7000);
-      const json = await res.json();
-      logDebug('amap:text', { keyword, useLocation, status: json.status, infocode: json.infocode, count: json.pois?.length });
-      if (json.status !== '1') return { pois: [], errorCode: json.infocode, errorMsg: readableAmapError(json.infocode, json.info) };
-      return { pois: mapPois(json.pois) };
-    } catch (e: any) {
-      const aborted = e?.name === 'AbortError';
-      logDebug('amap:text:ERR', { aborted, msg: e?.message || String(e) });
-      return { pois: [], errorMsg: aborted ? '请求超时，请重试' : '网络请求失败，请检查网络连接' };
-    }
-  }
-
-  // 1) around + types + weight
-  const r1 = await aroundCall({ types, sortrule: 'weight' });
-  if (r1.pois.length > 0) return r1;
-  if (isRealError(r1)) return r1;
-
-  // 2) around + types + distance
-  const r2 = await aroundCall({ types, sortrule: 'distance' });
-  if (r2.pois.length > 0) return r2;
-  if (isRealError(r2)) return r2;
-
-  // 3) around + keywords
-  const kw = TYPE_TO_KEYWORD[types];
-  if (kw) {
-    const r3 = await aroundCall({ keywords: kw, sortrule: 'distance' });
-    if (r3.pois.length > 0) return r3;
-    if (isRealError(r3)) return r3;
-
-    // 4) text + keywords + location（不限 radius，按距离）
-    const r4 = await textCall(kw, true);
-    if (r4.pois.length > 0) return r4;
-    if (isRealError(r4)) return r4;
-
-    // 5) text + keywords，最后兜底：全国按匹配度
-    const r5 = await textCall(kw, false);
-    if (r5.pois.length > 0) return r5;
-    return r5;
-  }
-
-  return r2;
+  const { data, errorMsg } = await callAmapProxy<AmapSearchResult>('search-nearby', {
+    lat, lng, types, radiusMeters, count,
+  });
+  logDebug('amap:searchNearby', { types, ok: !!data, count: data?.pois?.length, err: errorMsg });
+  if (errorMsg) return { pois: [], errorMsg };
+  return data || { pois: [] };
 }
 
 export type RegeoResult = {
   address: string;
   name: string;
-  /** 城市名（注意直辖市的 city 字段为空，已自动 fallback 到 province） */
+  /** 城市名（直辖市的 city 字段为空，已自动 fallback 到 province） */
   city: string;
   /** 高德城市编码（如 "0371"），可用于强等值比较 */
   cityCode: string;
@@ -213,79 +100,31 @@ export type RegeoResult = {
 /** 逆地理编码：坐标 → 地址 */
 export async function reverseGeocode(lat: number, lng: number): Promise<RegeoResult> {
   const empty: RegeoResult = { address: '', name: '未知地点', city: '', cityCode: '', province: '', district: '' };
-  const params = new URLSearchParams({
-    key: AMAP_WEB_KEY,
-    location: `${lng},${lat}`,
-    output: 'JSON',
-    extensions: 'base',
-  });
-  try {
-    const res = await fetch(`https://restapi.amap.com/v3/geocode/regeo?${params}`);
-    const json = await res.json();
-    logDebug('amap:regeo', { loc: `${lng},${lat}`, status: json.status, infocode: json.infocode });
-    if (json.status !== '1') return empty;
-    const info = json.regeocode?.addressComponent || {};
-    const formatted = json.regeocode?.formatted_address || '未知地点';
-    const name = info.poi || info.township || formatted.slice(-10);
-    // 城市字段：直辖市 city 为空，fallback 到 province；高德 city 字段在数组类型时也要兼容
-    const cityRaw = typeof info.city === 'string' ? info.city : '';
-    const provinceRaw = typeof info.province === 'string' ? info.province : '';
-    const districtRaw = typeof info.district === 'string' ? info.district : '';
-    const cityCodeRaw = typeof info.citycode === 'string' ? info.citycode : '';
-    return {
-      address: formatted,
-      name,
-      city: cityRaw || provinceRaw,
-      cityCode: cityCodeRaw,
-      province: provinceRaw,
-      district: districtRaw,
-    };
-  } catch (e: any) {
-    logDebug('amap:regeo:ERR', { msg: e?.message || String(e) });
-    return empty;
-  }
+  const { data, errorMsg } = await callAmapProxy<RegeoResult>('regeo', { lat, lng });
+  logDebug('amap:regeo', { loc: `${lng},${lat}`, ok: !!data, err: errorMsg });
+  if (errorMsg || !data) return empty;
+  return data;
 }
 
-/** IP 定位：基于手机公网 IP 推断当前城市中心坐标（精度到区级，不依赖 GPS） */
+/**
+ * IP 定位：基于手机公网 IP 推断城市中心。
+ *
+ * 在 Edge Function 端会把"调用方真实 IP"（x-forwarded-for）转给高德，
+ * 所以服务端代理也能拿到正确的用户所在城市，不会因为变成"服务器 IP"而错位。
+ */
 export async function ipLocate(): Promise<{ lat: number; lng: number; city: string } | null> {
-  const params = new URLSearchParams({ key: AMAP_WEB_KEY, output: 'JSON' });
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
-  try {
-    const res = await fetch(`https://restapi.amap.com/v3/ip?${params}`, { signal: controller.signal });
-    const json = await res.json();
-    logDebug('amap:ip', {
-      status: json.status,
-      infocode: json.infocode,
-      info: json.info,
-      city: typeof json.city === 'string' ? json.city : '[empty]',
-      province: typeof json.province === 'string' ? json.province : '[empty]',
-      rectType: typeof json.rectangle,
-      hasRect: typeof json.rectangle === 'string' && json.rectangle.length > 0,
-    });
-    // 高德在"IP 无法识别城市"时，会把 rectangle/city/province 都返回成空数组 []（而非空字符串）
-    // 必须用 typeof 判断才不会炸
-    if (json.status !== '1' || typeof json.rectangle !== 'string' || !json.rectangle) return null;
-    const parts = json.rectangle.split(';');
-    if (parts.length !== 2) return null;
-    const [lng1, lat1] = parts[0].split(',').map(Number);
-    const [lng2, lat2] = parts[1].split(',').map(Number);
-    if ([lng1, lat1, lng2, lat2].some((n) => !Number.isFinite(n))) return null;
-    return {
-      lat: (lat1 + lat2) / 2,
-      lng: (lng1 + lng2) / 2,
-      city: typeof json.city === 'string' ? json.city : '',
-    };
-  } catch (e: any) {
-    const aborted = e?.name === 'AbortError';
-    logDebug('amap:ip:ERR', { aborted, msg: e?.message || String(e) });
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  const { data, errorMsg } = await callAmapProxy<{ lat: number; lng: number; city: string } | null>('ip-locate', {});
+  logDebug('amap:ip', { ok: !!data, city: data?.city || '[empty]', err: errorMsg });
+  if (errorMsg) return null;
+  return data || null;
 }
 
-/** 生成 Amap WebView 地图 HTML */
+/**
+ * 生成 Amap WebView 地图 HTML。
+ *
+ * 注意：这里仍直接拼接 AMAP_JS_KEY —— 这是 JS API 类 KEY 的天然限制（HTML 必须能拿到才能渲染地图）。
+ * 安全靠高德后台为该 KEY 设置"应用名 / 包名 / SHA1 指纹"白名单，盗用者改不了 APK 签名就跑不了。
+ */
 export function buildMapHtml(params: {
   checkins: { lat: number; lng: number; name: string; type: string }[];
   planLocations?: { lat: number; lng: number; name: string; done?: boolean }[];
