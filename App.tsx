@@ -18,13 +18,15 @@ import { PlanDetailScreen } from './src/screens/PlanDetailScreen';
 import { TodayRouteScreen } from './src/screens/TodayRouteScreen';
 import { MatchesScreen } from './src/screens/MatchesScreen';
 import { EditProfileScreen } from './src/screens/EditProfileScreen';
+import { HubScreen } from './src/screens/HubScreen';
+import { DayPlanScreen } from './src/screens/DayPlanScreen';
+import { TodayCompletedScreen } from './src/screens/TodayCompletedScreen';
+import { prewarmHub, clearHubCache } from './src/lib/hubCache';
 import { DebugLogModal } from './src/components/DebugLogModal';
 import { AmapGeolocationWebView } from './src/components/AmapGeolocationWebView';
 import { supabase } from './src/lib/supabase';
-import { generateDayOutPlan } from './src/lib/dayOutPlan';
-import { savePlan, loadMyPlans, deleteSavedPlan, type SavedPlan } from './src/lib/plansApi';
+import { loadMyPlans, deleteSavedPlan, type SavedPlan } from './src/lib/plansApi';
 import { warmupLocation } from './src/lib/locationTask';
-import { loadTotalUnread } from './src/lib/matchApi';
 
 class ErrorBoundary extends Component<
   { children: React.ReactNode },
@@ -155,78 +157,36 @@ function AppInner() {
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const isAuthed = useMemo(() => Boolean(authUserId), [authUserId]);
 
+  // 一旦认证成功，立刻在后台预热"今日总览"需要的 4 个查询。
+  // 这样即使用户从登录界面切到 Hub 只用了 200ms，请求也可能已经先回来一部分了，
+  // HubScreen 走 hubCache 直接秒显，避免再看到一次粉色骨架卡片。
+  useEffect(() => {
+    if (authUserId) prewarmHub(authUserId).catch(() => {});
+  }, [authUserId]);
+
   /** 登录后屏幕导航 */
-  const [authedScreen, setAuthedScreen] = useState<'hub' | 'dayPlan' | 'footprints' | 'savedPlans' | 'planDetail' | 'todayRoute' | 'matches' | 'editProfile'>('hub');
+  const [authedScreen, setAuthedScreen] = useState<'hub' | 'dayPlan' | 'footprints' | 'savedPlans' | 'planDetail' | 'todayRoute' | 'todayDone' | 'matches' | 'editProfile'>('hub');
   const [totalUnread, setTotalUnread] = useState(0);
-  const [planSteps, setPlanSteps] = useState<string[]>([]);
+  /** 进入聊天列表时是否要直接打开某个 match 的聊天框（来自"今日总结"或"It's a Match"弹窗） */
+  const [pendingChatMatchId, setPendingChatMatchId] = useState<string | null>(null);
+  /**
+   * 进入「我的伯乐 / 匹配列表」时的模式：
+   *   - 'full'        从首页"我的伯乐"按钮进入：完整 UI（心动匹配 + 通讯录 主 Tab）
+   *   - 'todayMatch'  从今日打卡完成弹窗"查看匹配"进入：只显示今天匹配到的人，无通讯录
+   */
+  const [matchesMode, setMatchesMode] = useState<'full' | 'todayMatch'>('full');
+  /**
+   * 进入 todayRoute 的来源：
+   *   - 'hub'：从首页"今日卡片"进入 → 返回时回首页 Hub
+   *   - 'planDetail'：从"我的路线计划 → 详情"进入 → 返回时回 PlanDetail（按原路退回）
+   *   - 'todayDone'：从"今日总结"页里点击"今日出游计划"卡片进入 → 返回时回今日总结页
+   */
+  const [todayRouteOrigin, setTodayRouteOrigin] = useState<'hub' | 'planDetail' | 'todayDone'>('hub');
   const [savedPlans, setSavedPlans] = useState<SavedPlan[]>([]);
   const [activePlanId, setActivePlanId] = useState<string | null>(null);
   const [activePlan, setActivePlan] = useState<SavedPlan | null>(null);
-  const [savingPlan, setSavingPlan] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
-
-  const hubEncouragements = useMemo(
-    () => [
-      '今天出去走走吧，待着的时间都浪费了。',
-      '快去享受世界。',
-      '出门晒晒太阳，心情会亮一点。',
-      '别辜负好天气，哪怕只走十分钟。',
-      '慢一点也没关系，今天先迈出一小步。',
-      '世界很大，今天先探索家门口。',
-      '你值得被温柔对待，先从对自己温柔开始。',
-      '喝口水，深呼吸，再决定要不要出门。',
-      '不想社交也没关系，一个人散步也很好。',
-      '风会吹走一点烦心事，你只管出门就好。',
-      '今天没有任务清单，只有「让自己舒服一点」。',
-      '路在脚下，先穿上鞋就已经很棒了。',
-      '偶尔迷路也没关系，反正地球是圆的。',
-      '给今天的自己点个赞，能点开这个应用就很勇敢。',
-      '累了就坐一会儿，休息也是出门的一部分。',
-      '耳机里放首喜欢的歌，街道会变成你的背景乐。',
-      '买一杯想喝的饮料，当作给自己的小小奖励。',
-      '看看树、看看云，眼睛也需要放放假。',
-      '不必有趣，不必高效，只要真实。',
-      '你已经做得很好了，今天可以更轻松一点。',
-      '把「必须」换成「试试」，压力会小很多。',
-      '有人爱你，其中应该包括你自己。',
-      '晚一点出发也没关系，黄昏的路灯也很温柔。',
-      '雨停了再出门，或者带伞也可以。',
-      '今天的小目标：呼吸新鲜空气，别的随缘。',
-      '你不是机器，不需要一直运转。',
-      '世界在等你，不催你，慢慢来。',
-      '走一步算一步，也是一种智慧。',
-      '把焦虑留在家里，口袋只装手机和钥匙。',
-      '若此刻不想动，允许自己躺平一会儿，也很好。',
-      '阳光免费，微风免费，你也可以免费开心一下。',
-      '去见想见的人，或者先见见久违的自己。',
-      '生活偶尔卡壳很正常，你不需要一直顺滑。',
-      '今天的你，已经是经历过很多的你了，很了不起。',
-    ],
-    [],
-  );
-
-  const [hubEncouragement, setHubEncouragement] = useState(
-    () => hubEncouragements[Math.floor(Math.random() * hubEncouragements.length)],
-  );
-
-  useEffect(() => {
-    if (authedScreen === 'hub') {
-      setHubEncouragement(hubEncouragements[Math.floor(Math.random() * hubEncouragements.length)]);
-      if (authUserId) {
-        loadTotalUnread(supabase, authUserId).then(setTotalUnread).catch(() => {});
-      }
-    }
-  }, [authedScreen, hubEncouragements, authUserId]);
-
-  // 回到首页时每隔 30 秒刷新一次未读数
-  useEffect(() => {
-    if (!authUserId || authedScreen !== 'hub') return;
-    const id = setInterval(() => {
-      loadTotalUnread(supabase, authUserId).then(setTotalUnread).catch(() => {});
-    }, 30_000);
-    return () => clearInterval(id);
-  }, [authedScreen, authUserId]);
 
   useEffect(() => {
     let mounted = true;
@@ -354,36 +314,6 @@ function AppInner() {
     }
   }
 
-  function openDayPlan() {
-    setPlanSteps(generateDayOutPlan());
-    setAuthedScreen('dayPlan');
-  }
-
-  async function handleSavePlan() {
-    if (!authUserId || planSteps.length === 0) return;
-    setSavingPlan(true);
-    try {
-      const today = new Date().toISOString().slice(0, 10);
-      const { data: existing } = await supabase
-        .from('saved_plans')
-        .select('id')
-        .eq('user_id', authUserId)
-        .eq('plan_date', today);
-      if ((existing?.length ?? 0) >= 3) {
-        Alert.alert('今日收藏已满 🌸', '每天最多收藏 3 条出游计划，去「我的路线计划」里看看吧。');
-        return;
-      }
-      const { plan, error } = await savePlan(supabase, authUserId, '今日出游计划', today, planSteps);
-      if (error) { Alert.alert('收藏失败', error.message); return; }
-      Alert.alert('已收藏 🌸', '去「我的计划」添加具体地点，然后开始今日路线吧！', [
-        { text: '去添加地点', onPress: () => { setActivePlanId(plan!.id); setAuthedScreen('planDetail'); } },
-        { text: '稍后再说', style: 'cancel' },
-      ]);
-    } finally {
-      setSavingPlan(false);
-    }
-  }
-
   async function openSavedPlans() {
     if (!authUserId) return;
     const { plans } = await loadMyPlans(supabase, authUserId);
@@ -410,10 +340,6 @@ function AppInner() {
     );
   }
 
-  function regenerateDayPlan() {
-    setPlanSteps(generateDayOutPlan());
-  }
-
   async function handleLogout() {
     setLoading(true);
     try {
@@ -423,7 +349,7 @@ function AppInner() {
         setFormError(null);
         setSettingsOpen(false);
         setAuthedScreen('hub');
-        setPlanSteps([]);
+        clearHubCache();
       }
     } finally {
       setLoading(false);
@@ -437,7 +363,17 @@ function AppInner() {
       ) : isAuthed && authedScreen === 'matches' && authUserId ? (
         <MatchesScreen
           userId={authUserId}
-          onBack={() => setAuthedScreen('hub')}
+          initialMatchId={pendingChatMatchId}
+          mode={matchesMode}
+          onBack={() => {
+            setPendingChatMatchId(null);
+            // 从"今日匹配"视图返回应回到打卡页或今日总结页（看用户是哪条路径来的）
+            const back = matchesMode === 'todayMatch'
+              ? (todayRouteOrigin === 'todayDone' ? 'todayDone' : 'todayRoute')
+              : 'hub';
+            setMatchesMode('full');
+            setAuthedScreen(back as typeof authedScreen);
+          }}
           onUnreadChange={setTotalUnread}
         />
       ) : isAuthed && authedScreen === 'editProfile' && authUserId ? (
@@ -447,14 +383,47 @@ function AppInner() {
           planId={activePlanId}
           userId={authUserId}
           onBack={() => setAuthedScreen('savedPlans')}
-          onStartTracking={(plan) => { setActivePlan(plan); setAuthedScreen('todayRoute'); }}
+          onStartTracking={(plan) => {
+            setActivePlan(plan);
+            setTodayRouteOrigin('planDetail');
+            setAuthedScreen('todayRoute');
+          }}
+        />
+      ) : isAuthed && authedScreen === 'todayDone' && authUserId ? (
+        <TodayCompletedScreen
+          userId={authUserId}
+          onBack={() => setAuthedScreen('hub')}
+          onOpenMatchChat={(matchId) => {
+            setPendingChatMatchId(matchId);
+            // 从今日总结点某条今日匹配 → 直接进聊天，仍属于"今日匹配"视图
+            setMatchesMode('todayMatch');
+            setAuthedScreen('matches');
+          }}
+          onOpenPlanRoute={(plan) => {
+            setActivePlan(plan);
+            setTodayRouteOrigin('todayDone');
+            setAuthedScreen('todayRoute');
+          }}
         />
       ) : isAuthed && authedScreen === 'todayRoute' && activePlan && authUserId ? (
         <TodayRouteScreen
           plan={activePlan}
           userId={authUserId}
-          onBack={() => setAuthedScreen('planDetail')}
-          onGoMatches={() => setAuthedScreen('matches')}
+          onBack={() => {
+            const back = todayRouteOrigin === 'planDetail'
+              ? 'planDetail'
+              : todayRouteOrigin === 'todayDone'
+                ? 'todayDone'
+                : 'hub';
+            setAuthedScreen(back);
+          }}
+          onGoMatches={(matchId) => {
+            setPendingChatMatchId(matchId || null);
+            // 打卡完成弹窗 / "查看共同足迹的人" → 今日匹配视图（无通讯录）
+            setMatchesMode('todayMatch');
+            setAuthedScreen('matches');
+          }}
+          onGoTodayDone={() => setAuthedScreen('todayDone')}
         />
       ) : isAuthed && authedScreen === 'savedPlans' && authUserId ? (
         <SafeAreaView style={styles.safe}>
@@ -664,119 +633,32 @@ function AppInner() {
                   </View>
                 ) : null}
               </>
-            ) : authedScreen === 'hub' ? (
-              <>
-                <View style={styles.hubHeaderWrap}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="打开设置"
-                    onPress={() => setSettingsOpen(true)}
-                    style={({ pressed }) => [styles.hubSettingsBtn, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.hubSettingsBtnText}>⚙ 设置</Text>
-                  </Pressable>
-                  <View style={styles.flowerHeader}>
-                    <Text style={styles.flowerHeaderText}>🌸 🌸 🌸</Text>
-                  </View>
-                </View>
-                <Text style={styles.cardTitle}>欢迎回来</Text>
-                <Text style={styles.cardSubtitle}>
-                  {userEmail ? userEmail : '已登录'}
-                </Text>
-
-                <Text style={styles.hubSectionLabel}>功能</Text>
-                <View style={styles.hubTopBar}>
-                  <Pressable
-                    onPress={openDayPlan}
-                    style={({ pressed }) => [styles.hubTopBtn, styles.hubTopBtnPrimary, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.hubTopBtnPrimaryText}>今日出游计划</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => setAuthedScreen('footprints')}
-                    style={({ pressed }) => [styles.hubTopBtn, styles.hubTopBtnMuted, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.hubTopBtnMutedText}>足迹记录</Text>
-                    <Text style={styles.hubSoon}>动态 · 我的主页</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => setAuthedScreen('matches')}
-                    style={({ pressed }) => [styles.hubTopBtn, styles.hubTopBtnMuted, pressed && styles.pressed]}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-                      <Text style={styles.hubTopBtnMutedText}>心动匹配</Text>
-                      {totalUnread > 0 && (
-                        <View style={styles.hubUnreadBadge}>
-                          <Text style={styles.hubUnreadBadgeText}>
-                            {totalUnread > 99 ? '99+' : totalUnread}
-                          </Text>
-                        </View>
-                      )}
-                    </View>
-                    <Text style={styles.hubSoon}>{totalUnread > 0 ? `${totalUnread} 条未读消息` : '查看所有匹配'}</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={openSavedPlans}
-                    style={({ pressed }) => [styles.hubTopBtn, styles.hubTopBtnMuted, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.hubTopBtnMutedText}>我的路线计划</Text>
-                    <Text style={styles.hubSoon}>查看已收藏计划</Text>
-                  </Pressable>
-                </View>
-
-                <View style={styles.encouragementBubble} accessibilityLiveRegion="polite">
-                  <Text style={styles.encouragementLabel}>💬 今日一句</Text>
-                  <Text style={styles.encouragementText}>{hubEncouragement}</Text>
-                  <Pressable
-                    onPress={() =>
-                      setHubEncouragement(
-                        hubEncouragements[Math.floor(Math.random() * hubEncouragements.length)],
-                      )
-                    }
-                    style={({ pressed }) => [styles.encouragementRefresh, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.encouragementRefreshText}>换一句</Text>
-                  </Pressable>
-                </View>
-              </>
-            ) : (
-              <>
-                <Pressable
-                  onPress={() => setAuthedScreen('hub')}
-                  style={({ pressed }) => [styles.backRow, pressed && styles.pressed]}
-                >
-                  <Text style={styles.backText}>‹ 返回</Text>
-                </Pressable>
-                <View style={styles.planTitleDecor}>
-                  <Text style={styles.flowerAccentSmall}>✿ 🌸 · 🌸 ✿</Text>
-                </View>
-                <Text style={styles.cardTitle}>今日出游计划</Text>
-                <Text style={styles.cardSubtitle}>下面是今天可以照做的一套流程；不写死店名和地址，用随机规则帮你少纠结。</Text>
-
-                <View style={styles.planPanel}>
-                  {planSteps.map((line, idx) => (
-                    <View key={`${idx}-${line.slice(0, 12)}`} style={styles.planStepRow}>
-                      <Text style={styles.planStepNum}>{idx + 1}</Text>
-                      <Text style={styles.planStepText}>{line}</Text>
-                    </View>
-                  ))}
-                </View>
-
-                <Pressable
-                  onPress={regenerateDayPlan}
-                  style={({ pressed }) => [styles.secondaryBtn, pressed && styles.pressed]}
-                >
-                  <Text style={styles.secondaryBtnText}>不满意？重新生成一份</Text>
-                </Pressable>
-                <Pressable
-                  onPress={handleSavePlan}
-                  disabled={savingPlan}
-                  style={({ pressed }) => [styles.primaryBtn, { marginTop: 10 }, pressed && styles.primaryBtnPressed, savingPlan && styles.primaryBtnDisabled]}
-                >
-                  {savingPlan ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>收藏这份计划 🌸</Text>}
-                </Pressable>
-              </>
-            )}
+            ) : authedScreen === 'hub' && authUserId ? (
+              <HubScreen
+                userId={authUserId}
+                userEmail={userEmail}
+                totalUnread={totalUnread}
+                onTotalUnreadChange={setTotalUnread}
+                onOpenSettings={() => setSettingsOpen(true)}
+                onOpenDayPlan={() => setAuthedScreen('dayPlan')}
+                onOpenFootprints={() => setAuthedScreen('footprints')}
+                onOpenMatches={() => { setMatchesMode('full'); setAuthedScreen('matches'); }}
+                onOpenSavedPlans={openSavedPlans}
+                onOpenTodayRoute={(plan) => {
+                  setActivePlan(plan);
+                  setTodayRouteOrigin('hub');
+                  setAuthedScreen('todayRoute');
+                }}
+                onOpenTodayDone={() => setAuthedScreen('todayDone')}
+                onOpenPlanDetail={(planId) => { setActivePlanId(planId); setAuthedScreen('planDetail'); }}
+              />
+            ) : authUserId ? (
+              <DayPlanScreen
+                userId={authUserId}
+                onBack={() => setAuthedScreen('hub')}
+                onPlanSaved={(planId) => { setActivePlanId(planId); setAuthedScreen('planDetail'); }}
+              />
+            ) : null}
           </View>
 
           {!isAuthed ? <Text style={styles.footer}>由 Supabase 提供身份与数据服务</Text> : null}
@@ -1332,6 +1214,153 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 11,
     fontWeight: '800',
+  },
+  // ========= 今日总览卡片 =========
+  hubOverview: {
+    gap: 12,
+    marginBottom: 22,
+  },
+  overviewCardPrimary: {
+    backgroundColor: colors.primary,
+    borderRadius: 16,
+    paddingVertical: 18,
+    paddingHorizontal: 18,
+    shadowColor: colors.primary,
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.18,
+    shadowRadius: 8,
+    elevation: 3,
+  },
+  overviewCardTitlePrimary: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '700',
+    marginBottom: 8,
+  },
+  overviewCardSubPrimary: {
+    color: '#FFE4F1',
+    fontSize: 13,
+    marginTop: 6,
+  },
+  progressBarOuter: {
+    height: 6,
+    backgroundColor: 'rgba(255,255,255,0.25)',
+    borderRadius: 3,
+    overflow: 'hidden',
+    marginTop: 4,
+  },
+  progressBarInner: {
+    height: '100%',
+    backgroundColor: '#fff',
+    borderRadius: 3,
+  },
+  overviewCardAccent: {
+    backgroundColor: '#FFF0F6',
+    borderRadius: 14,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  overviewCardTitleAccent: {
+    color: colors.primary,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  overviewCardSubAccent: {
+    color: colors.muted,
+    fontSize: 13,
+    marginTop: 4,
+  },
+  overviewCardMuted: {
+    backgroundColor: colors.inputBg,
+    borderRadius: 14,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  overviewCardTitleMuted: {
+    color: colors.text,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  overviewCardSubMuted: {
+    color: colors.muted,
+    fontSize: 13,
+    marginTop: 4,
+  },
+  overviewCardRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  // ========= AI 输入框区 =========
+  aiInputWrap: {
+    backgroundColor: '#FFF8FB',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  aiInputLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.primary,
+    marginBottom: 8,
+  },
+  aiInputBox: {
+    backgroundColor: '#fff',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: colors.text,
+    borderWidth: 1,
+    borderColor: colors.border,
+    minHeight: 60,
+    maxHeight: 120,
+    textAlignVertical: 'top',
+  },
+  aiGenerateBtn: {
+    backgroundColor: colors.primary,
+    borderRadius: 10,
+    paddingVertical: 11,
+    alignItems: 'center',
+    marginTop: 10,
+  },
+  aiGenerateBtnText: {
+    color: '#fff',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  aiHintOk: {
+    fontSize: 12,
+    color: colors.success,
+    marginTop: 8,
+    textAlign: 'center',
+  },
+  aiHintWarn: {
+    fontSize: 12,
+    color: colors.muted,
+    marginTop: 8,
+    textAlign: 'center',
+  },
+  // ========= 紧凑版快捷入口（"更多"区域）=========
+  hubTopBtnSm: {
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.inputBg,
+  },
+  hubTopBtnSmText: {
+    color: colors.text,
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'center',
   },
   backRow: {
     alignSelf: 'flex-start',

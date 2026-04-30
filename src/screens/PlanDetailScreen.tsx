@@ -12,7 +12,7 @@ import {
 import { supabase } from '../lib/supabase';
 import { loadPlanById, addLocationToPlan, removeLocationFromPlan, type SavedPlan, type PlanLocation } from '../lib/plansApi';
 import { searchNearby, searchPlaces, type AmapPoi } from '../lib/amapApi';
-import { getCurrentPosition, clearLocationCache } from '../lib/locationTask';
+import { getCurrentPosition, onLocationChange } from '../lib/locationTask';
 import { loadTodayCheckins } from '../lib/checkinApi';
 import { DebugLogModal } from '../components/DebugLogModal';
 import { logDebug } from '../lib/debugLog';
@@ -93,12 +93,14 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
     }
   }
 
-  async function fetchPos() {
-    logDebug('plan:fetchPos:start');
+  /**
+   * @param force 用户主动点"重试定位"时传 true，跳过 5 分钟缓存重新跑赛跑
+   */
+  async function fetchPos(force = false) {
+    logDebug('plan:fetchPos:start', { force });
     setLocating(true);
-    setUserPos(null);
-    await clearLocationCache();
-    const pos = await getCurrentPosition();
+    if (force) setUserPos(null);
+    const pos = await getCurrentPosition({ forceRefresh: force });
     logDebug('plan:fetchPos:done', pos ? { lat: pos.lat.toFixed(5), lng: pos.lng.toFixed(5) } : 'null');
     if (pos) setUserPos(pos);
     setLocating(false);
@@ -111,6 +113,16 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
       setLoading(false);
     })();
     fetchPos();
+
+    // 跨城检测：后台静默校验如果发现城市变了，自动刷新坐标 + 清除已加载的 POI
+    // 上层 effect（监听 userPos）会自动重新加载附近 POI
+    const off = onLocationChange((p) => {
+      logDebug('plan:loc:city-changed', { city: p.city });
+      setUserPos({ lat: p.lat, lng: p.lng });
+      setNearbyPois([]);
+      setActiveCategory(null);
+    });
+    return off;
   }, []);
 
   async function loadNearby(types: string) {
@@ -372,7 +384,7 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
           {!userPos && !locating && (
             <View>
               <Text style={styles.muted}>📍 定位失败，请点击重试。</Text>
-              <Pressable onPress={fetchPos} style={({ pressed }) => [styles.retryBtn, { marginTop: 8 }, pressed && styles.pressed]}>
+              <Pressable onPress={() => fetchPos(true)} style={({ pressed }) => [styles.retryBtn, { marginTop: 8 }, pressed && styles.pressed]}>
                 <Text style={styles.retryBtnText}>🔄 重试定位</Text>
               </Pressable>
             </View>

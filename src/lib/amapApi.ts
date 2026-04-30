@@ -199,8 +199,20 @@ export async function searchNearby(
   return r2;
 }
 
+export type RegeoResult = {
+  address: string;
+  name: string;
+  /** 城市名（注意直辖市的 city 字段为空，已自动 fallback 到 province） */
+  city: string;
+  /** 高德城市编码（如 "0371"），可用于强等值比较 */
+  cityCode: string;
+  province: string;
+  district: string;
+};
+
 /** 逆地理编码：坐标 → 地址 */
-export async function reverseGeocode(lat: number, lng: number): Promise<{ address: string; name: string }> {
+export async function reverseGeocode(lat: number, lng: number): Promise<RegeoResult> {
+  const empty: RegeoResult = { address: '', name: '未知地点', city: '', cityCode: '', province: '', district: '' };
   const params = new URLSearchParams({
     key: AMAP_WEB_KEY,
     location: `${lng},${lat}`,
@@ -211,14 +223,26 @@ export async function reverseGeocode(lat: number, lng: number): Promise<{ addres
     const res = await fetch(`https://restapi.amap.com/v3/geocode/regeo?${params}`);
     const json = await res.json();
     logDebug('amap:regeo', { loc: `${lng},${lat}`, status: json.status, infocode: json.infocode });
-    if (json.status !== '1') return { address: '', name: '未知地点' };
-    const info = json.regeocode?.addressComponent;
+    if (json.status !== '1') return empty;
+    const info = json.regeocode?.addressComponent || {};
     const formatted = json.regeocode?.formatted_address || '未知地点';
-    const name = info?.poi || info?.township || formatted.slice(-10);
-    return { address: formatted, name };
+    const name = info.poi || info.township || formatted.slice(-10);
+    // 城市字段：直辖市 city 为空，fallback 到 province；高德 city 字段在数组类型时也要兼容
+    const cityRaw = typeof info.city === 'string' ? info.city : '';
+    const provinceRaw = typeof info.province === 'string' ? info.province : '';
+    const districtRaw = typeof info.district === 'string' ? info.district : '';
+    const cityCodeRaw = typeof info.citycode === 'string' ? info.citycode : '';
+    return {
+      address: formatted,
+      name,
+      city: cityRaw || provinceRaw,
+      cityCode: cityCodeRaw,
+      province: provinceRaw,
+      district: districtRaw,
+    };
   } catch (e: any) {
     logDebug('amap:regeo:ERR', { msg: e?.message || String(e) });
-    return { address: '', name: '未知地点' };
+    return empty;
   }
 }
 

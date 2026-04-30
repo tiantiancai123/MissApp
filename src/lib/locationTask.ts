@@ -3,7 +3,7 @@ import * as TaskManager from 'expo-task-manager';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { distanceMeters } from './checkinApi';
 import { logDebug } from './debugLog';
-import { ipLocate } from './amapApi';
+import { ipLocate, reverseGeocode } from './amapApi';
 import { webGeolocate } from './amapWebGeolocation';
 
 export const LOCATION_TASK = 'background-location-task';
@@ -161,20 +161,104 @@ export async function stopBackgroundLocation() {
 const LAST_POS_KEY = '@last_known_position';
 
 /**
- * 清除本地持久化的定位（接口保留，同时也真的清掉历史，
- * 防止旧版本写入的、可能跨城/跨天的位置被任何人读到）。
+ * 短期缓存（5 分钟内）：
+ *   - 5 分钟内进任何需要定位的页面，立即返回缓存坐标 → 体验"瞬间响应"
+ *   - 后台静默重定位 + 反查城市
+ *     - 城市变了 → 覆盖缓存 + 通过 onLocationChange 通知 UI 刷新
+ *     - 城市没变 → 只刷新 timestamp，UI 不动
+ *   - 跨城/跨天风险：通过城市名校验后才覆盖，不会出现"郑州显示北京"的问题
  */
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
+type CachedPos = {
+  lat: number;
+  lng: number;
+  city: string;
+  cityCode?: string;
+  savedAt: number;
+};
+
+/** 清除本地持久化定位 */
 export async function clearLocationCache() {
   try { await AsyncStorage.removeItem(LAST_POS_KEY); } catch {}
 }
 
-/**
- * 读取上次持久化的定位。
- * ⚠️ 已废弃：getCurrentPosition 不再使用，仅保留接口避免 breaking。
- * 跨天/跨城风险高（昨天北京，今天郑州），不应该作为兜底位置。
- */
+async function readCache(): Promise<CachedPos | null> {
+  try {
+    const raw = await AsyncStorage.getItem(LAST_POS_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (
+      !obj ||
+      typeof obj.lat !== 'number' ||
+      typeof obj.lng !== 'number' ||
+      typeof obj.savedAt !== 'number'
+    ) return null;
+    return obj as CachedPos;
+  } catch { return null; }
+}
+
+async function writeCache(p: CachedPos) {
+  try { await AsyncStorage.setItem(LAST_POS_KEY, JSON.stringify(p)); } catch {}
+}
+
+/** @deprecated 已废弃；保留空实现避免 breaking */
 export async function getPersistedPosition(): Promise<{ lat: number; lng: number; savedAt?: number } | null> {
   return null;
+}
+
+// ===== 位置变化订阅（跨城刷新 UI 用）=====
+
+export type LocationChangePayload = { lat: number; lng: number; city: string };
+type LocationChangeListener = (p: LocationChangePayload) => void;
+const _locListeners = new Set<LocationChangeListener>();
+
+/**
+ * 订阅位置变化事件。
+ * 仅在"后台校验发现城市变化"时触发，UI 应该重新加载基于位置的数据（推荐 POI 等）。
+ * 返回一个取消订阅函数。
+ */
+export function onLocationChange(fn: LocationChangeListener): () => void {
+  _locListeners.add(fn);
+  return () => { _locListeners.delete(fn); };
+}
+
+function _emitLocChange(p: LocationChangePayload) {
+  _locListeners.forEach((fn) => { try { fn(p); } catch {} });
+}
+
+let _bgRefreshing = false;
+
+/** 后台静默校验：拿一个新坐标 → reverseGeocode → 比对城市 → 决定是否覆盖 + 通知 UI */
+async function refreshAndValidateInBackground(prev: CachedPos) {
+  if (_bgRefreshing) return;
+  _bgRefreshing = true;
+  try {
+    const fresh = await raceForFreshPosition();
+    if (!fresh) {
+      logDebug('loc:cache:bg-no-fresh');
+      return;
+    }
+    const r = await reverseGeocode(fresh.lat, fresh.lng);
+    const newCity = r.city || '';
+    const newCode = r.cityCode || '';
+    const cityChanged = !!newCity && !!prev.city && newCity !== prev.city;
+    await writeCache({
+      lat: fresh.lat,
+      lng: fresh.lng,
+      city: newCity || prev.city,
+      cityCode: newCode || prev.cityCode,
+      savedAt: Date.now(),
+    });
+    if (cityChanged) {
+      logDebug('loc:cache:city-changed', { old: prev.city, new: newCity });
+      _emitLocChange({ lat: fresh.lat, lng: fresh.lng, city: newCity });
+    } else {
+      logDebug('loc:cache:bg-refreshed', { city: newCity || prev.city });
+    }
+  } finally {
+    _bgRefreshing = false;
+  }
 }
 
 /**
@@ -253,15 +337,53 @@ async function waitFirstFix(maxWaitMs: number): Promise<{ lat: number; lng: numb
 }
 
 /**
- * 获取当前位置。**只用本次会话内的实时数据**，不读 AsyncStorage 历史位置（避免跨城）。
- * 策略——GPS 轮询 + IP 定位并行赛跑：
- *   - 一进来同时发起 IP 定位（~500ms 出结果）和 GPS 轮询
- *   - GPS 3 秒内拿到 → 用 GPS（精度最高）
- *   - GPS 拿不到、IP 拿到了 → 用 IP（精度区级，1-5km，够用）
- *   - GPS 又拿到了 → 后台静默升级（不再 return）
- *   - GPS 和 IP 都挂 → 返回 null，UI 提示用户
+ * 获取当前位置（外层）。
+ *
+ * 默认走 5 分钟短期缓存：
+ *   - cache 命中（5 分钟内）→ 立即返回缓存坐标 + 后台静默校验（跨城会通过 onLocationChange 通知）
+ *   - cache 未命中 → 走完整赛跑（GPS / Web / IP）→ 拿到后异步反查城市并写缓存
+ *
+ * 调 getCurrentPosition({ forceRefresh: true }) 强制跳过缓存（如用户点"重试定位"按钮）。
  */
-export async function getCurrentPosition(): Promise<{ lat: number; lng: number } | null> {
+export async function getCurrentPosition(opts?: { forceRefresh?: boolean }): Promise<{ lat: number; lng: number } | null> {
+  const cached = await readCache();
+  if (!opts?.forceRefresh && cached && Date.now() - cached.savedAt < CACHE_TTL_MS) {
+    logDebug('loc:cache:fast-hit', {
+      age_ms: Date.now() - cached.savedAt,
+      city: cached.city,
+    });
+    // fire-and-forget：后台静默校验，不阻塞返回
+    refreshAndValidateInBackground(cached).catch(() => {});
+    return { lat: cached.lat, lng: cached.lng };
+  }
+
+  const fresh = await raceForFreshPosition();
+  if (fresh) {
+    // 异步反查城市后写缓存，不阻塞 UI
+    (async () => {
+      const r = await reverseGeocode(fresh.lat, fresh.lng);
+      await writeCache({
+        lat: fresh.lat,
+        lng: fresh.lng,
+        city: r.city || '',
+        cityCode: r.cityCode || '',
+        savedAt: Date.now(),
+      });
+      logDebug('loc:cache:write', { city: r.city || '(empty)', code: r.cityCode || '(empty)' });
+    })().catch(() => {});
+  }
+  return fresh;
+}
+
+/**
+ * 跑一次实时定位赛跑（内部）。**只用本次会话内的实时数据**，不读缓存。
+ * 策略——GPS / Web / IP 三路并行：
+ *   - 阶段 1 (0–3s)  : GPS 或 Web 任一出就用（高精度）
+ *   - 阶段 2 (3–10s) : 等 Web（基站/WiFi 混合定位）
+ *   - 阶段 3        : IP 兜底
+ *   - 阶段 4        : 最后再等 GPS / Web 超时完成
+ */
+async function raceForFreshPosition(): Promise<{ lat: number; lng: number } | null> {
   const t0 = Date.now();
 
   const perm = await Location.requestForegroundPermissionsAsync().catch(() => ({ status: 'denied' as const }));

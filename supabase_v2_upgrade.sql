@@ -18,6 +18,24 @@ CREATE POLICY "profiles_select_authenticated"
 -- -------------------- 2. matches 加 initiated_by 字段 --------------------
 ALTER TABLE public.matches ADD COLUMN IF NOT EXISTS initiated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL;
 
+-- 区分"自动匹配（基于足迹）"和"主动加好友（通讯录搜索添加）"。
+-- 自动匹配 → false；通讯录 + 加好友 → true。
+ALTER TABLE public.matches ADD COLUMN IF NOT EXISTS is_friend boolean NOT NULL DEFAULT false;
+
+-- 加好友的"审核流程"。
+--   NULL       = 已生效（自动匹配 / 已接受的朋友请求）
+--   'pending'  = 我向对方发出的请求，正在等 TA 同意
+--   'declined' = 被对方拒绝（前端通常会过滤掉，或留作"重新发起"判断）
+-- pending 状态下双方都看不到聊天界面，只能由 initiated_by 的对面（即被请求方）选择 接受/拒绝。
+ALTER TABLE public.matches ADD COLUMN IF NOT EXISTS friend_status text;
+CREATE INDEX IF NOT EXISTS matches_friend_status_idx ON public.matches (friend_status) WHERE friend_status IS NOT NULL;
+
+-- -------------------- posts: 朋友圈可见性 --------------------
+-- 'public'  = 广场（全站）可见 + 个人主页可见
+-- 'profile' = 仅个人主页可见（不会出现在广场 feed 里）
+-- 'private' = 仅自己可见
+ALTER TABLE public.posts ADD COLUMN IF NOT EXISTS visibility text NOT NULL DEFAULT 'public';
+
 -- 修复上一波的 RLS（两边都可插/更新）
 DROP POLICY IF EXISTS "matches_insert_own" ON public.matches;
 CREATE POLICY "matches_insert_own" ON public.matches FOR INSERT TO authenticated

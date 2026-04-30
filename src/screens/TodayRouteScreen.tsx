@@ -8,17 +8,22 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { Image } from 'expo-image';
 import WebView from 'react-native-webview';
+import * as ImagePicker from 'expo-image-picker';
 import { supabase } from '../lib/supabase';
 import { type SavedPlan } from '../lib/plansApi';
-import { loadTodayCheckins, createCheckin, alreadyCheckedIn, distanceMeters, type Checkin } from '../lib/checkinApi';
+import { loadTodayCheckins, createCheckin, deleteCheckin, alreadyCheckedIn, distanceMeters, type Checkin } from '../lib/checkinApi';
 import { reverseGeocode, buildMapHtml } from '../lib/amapApi';
 import { saveTodayPlanLocations, startBackgroundLocation, stopBackgroundLocation, consumePendingCheckins, getCurrentPosition } from '../lib/locationTask';
 import { triggerMatching } from '../lib/matchApi';
 import { loadProfile, type Profile } from '../lib/profileApi';
+import { createPostWithImages, POST_IMAGES_BUCKET, type PostVisibility } from '../lib/footprintsApi';
+import { logDebug } from '../lib/debugLog';
+import { DayShareCardModal } from '../components/DayShareCardModal';
 
 const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', muted: '#8B6B78', border: '#FBCFE8', inputBg: '#FFF5F9' };
 
@@ -26,10 +31,17 @@ type Props = {
   plan: SavedPlan;
   userId: string;
   onBack: () => void;
-  onGoMatches: () => void;
+  /**
+   * 跳转到聊天页。
+   * 如果传了 matchId 则直接打开对应的聊天框（"打招呼"流程）；
+   * 不传则进聊天列表（"查看所有匹配"流程）。
+   */
+  onGoMatches: (matchId?: string) => void;
+  /** 匹配完成后点"查看共同足迹的人"跳转到今日总结页 */
+  onGoTodayDone: () => void;
 };
 
-export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
+export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayDone }: Props) {
   const [checkins, setCheckins] = useState<Checkin[]>([]);
   const [loading, setLoading] = useState(true);
   const [tracking, setTracking] = useState(false);
@@ -38,7 +50,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
   const [lastAutoName, setLastAutoName] = useState<string | null>(null);
   const [matchingDone, setMatchingDone] = useState(false);
   const [myProfile, setMyProfile] = useState<Profile | null>(null);
-  const [matchPopup, setMatchPopup] = useState<{ others: Profile[]; placeName: string } | null>(null);
+  const [matchPopup, setMatchPopup] = useState<{ others: Profile[]; placeName: string; matchId: string | null } | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const today = new Date().toISOString().slice(0, 10);
@@ -118,66 +130,278 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
 
   const [manualCheckinLoading, setManualCheckinLoading] = useState(false);
 
-  async function manualCheckin() {
-    if (manualCheckinLoading) return;
-    setManualCheckinLoading(true);
+  // ========= 拍照打卡相关 state =========
+  const [photoModalOpen, setPhotoModalOpen] = useState(false);
+  const [pickingImage, setPickingImage] = useState(false);
+  const [pickedImages, setPickedImages] = useState<string[]>([]);
+  const [photoNote, setPhotoNote] = useState('');
+  /** 朋友圈可见性：默认 public（全站可见） */
+  const [photoVisibility, setPhotoVisibility] = useState<PostVisibility>('public');
+  const [photoSubmitting, setPhotoSubmitting] = useState(false);
+  const [photoCheckinTarget, setPhotoCheckinTarget] = useState<{
+    lat: number;
+    lng: number;
+    placeName: string;
+    address: string;
+    planLocationId: string | null;
+  } | null>(null);
+
+  // ========= 一日总结 分享卡 =========
+  const [shareCardOpen, setShareCardOpen] = useState(false);
+  const [todayPhotoUrls, setTodayPhotoUrls] = useState<string[]>([]);
+
+  /** 加载今日 posts 的图片 url（用于在分享卡里展示拍的照片） */
+  const loadTodayPhotoUrls = useCallback(async (): Promise<string[]> => {
+    const start = `${today}T00:00:00`;
+    const end = `${today}T23:59:59`;
+    const { data: posts } = await supabase
+      .from('posts')
+      .select('id')
+      .eq('author_id', userId)
+      .gte('created_at', start)
+      .lte('created_at', end);
+    if (!posts?.length) return [];
+    const { data: imgs } = await supabase
+      .from('post_images')
+      .select('storage_path')
+      .in('post_id', posts.map((p) => p.id))
+      .order('sort_order', { ascending: true });
+    if (!imgs?.length) return [];
+    return imgs.map((i) => supabase.storage.from(POST_IMAGES_BUCKET).getPublicUrl(i.storage_path).data.publicUrl);
+  }, [userId, today]);
+
+  async function openShareCard() {
+    const urls = await loadTodayPhotoUrls();
+    setTodayPhotoUrls(urls);
+    setShareCardOpen(true);
+  }
+
+  /**
+   * 选下一个该打卡的目标。
+   *
+   * 规则（按优先级）：
+   *   1. 在 200m 内 **且** 还没打过卡的计划地点：按 plan.locations 的"用户添加顺序"返回第 1 个；
+   *      → 这样即便两个计划地点彼此挨得很近，也是按顺序逐个打，不会再被「重复打卡」拦下。
+   *   2. 200m 内有计划地点，但全都已经打过卡 → 返回 'all-checked'，调用方提示用户。
+   *   3. 200m 内一个计划地点都没有 → 返回 'free'，调用方走"额外打卡 / 自由打卡"。
+   */
+  type PickedTarget =
+    | { kind: 'plan'; location: SavedPlan['locations'][number] }
+    | { kind: 'all-checked'; names: string[] }
+    | { kind: 'free' };
+
+  function pickNextCheckinTarget(
+    pos: { lat: number; lng: number },
+    cur: Checkin[],
+  ): PickedTarget {
+    const checkedLocIds = new Set(cur.map((c) => c.plan_location_id).filter(Boolean) as string[]);
+    const within200 = plan.locations.filter(
+      (l) => distanceMeters(pos.lat, pos.lng, l.lat, l.lng) < 200,
+    );
+    const within200Unchecked = within200.filter((l) => !checkedLocIds.has(l.id));
+    if (within200Unchecked.length > 0) {
+      return { kind: 'plan', location: within200Unchecked[0] };
+    }
+    if (within200.length > 0) {
+      return { kind: 'all-checked', names: within200.map((l) => l.name) };
+    }
+    return { kind: 'free' };
+  }
+
+  /**
+   * 用户点"📸 拍照打卡"流程：
+   *   1. 拿一次实时位置（forceRefresh）
+   *   2. 用 pickNextCheckinTarget 决定本次打哪个：未打卡的计划地点优先（按用户添加顺序）
+   *   3. 200m 内的计划地点都打过 → 不让继续；不在任何计划地点 → 自由打卡（reverseGeocode 取地名）
+   *   4. 弹 ImagePicker 选/拍照 → 选完图打开 Modal 让用户加文字 → 提交（写 checkin + 写 post）
+   */
+  async function startPhotoCheckin() {
+    if (pickingImage || photoSubmitting) return;
+    setPickingImage(true);
     try {
-      const pos = await getCurrentPosition();
-      if (!pos) { Alert.alert('获取位置失败', '请确认已允许定位权限。'); return; }
-      const { checkins: cur } = await loadTodayCheckins(supabase, userId);
-      if (alreadyCheckedIn(cur, pos.lat, pos.lng)) {
-        Alert.alert('重复打卡', '你在此地附近已打过卡了。'); return;
+      const pos = await getCurrentPosition({ forceRefresh: true });
+      if (!pos) {
+        Alert.alert('获取位置失败', '请确认已允许定位权限。');
+        return;
       }
-
-      // 判断是否在计划地点 200m 内
-      const nearby = plan.locations.find(
-        (l) => distanceMeters(pos.lat, pos.lng, l.lat, l.lng) < 200,
-      );
-
-      if (!nearby) {
-        // 不在任何计划地点附近 → 提示用户
+      const { checkins: cur } = await loadTodayCheckins(supabase, userId);
+      const target = pickNextCheckinTarget(pos, cur);
+      if (target.kind === 'all-checked') {
         Alert.alert(
-          '不在目标地点附近',
-          '你当前不在任何计划地点的 200 米范围内。\n\n到达目标地点后再打卡，或点击「额外打卡」记录当前位置。',
-          [
-            { text: '取消', style: 'cancel' },
-            {
-              text: '额外打卡',
-              onPress: async () => {
-                const geo = await reverseGeocode(pos.lat, pos.lng);
-                await createCheckin(supabase, {
-                  user_id: userId,
-                  plan_id: plan.id,
-                  plan_location_id: null,
-                  place_name: '额外打卡',
-                  address: geo.address || geo.name,
-                  lat: pos.lat,
-                  lng: pos.lng,
-                  checkin_type: 'manual',
-                });
-                await reload();
-              },
-            },
-          ],
+          '附近的计划地点都已打卡',
+          `「${target.names.join('、')}」附近的计划地点你都已经打过卡啦，继续向下一个地点出发吧～`,
         );
         return;
       }
 
-      // 在计划地点附近 → 正常打卡
-      await createCheckin(supabase, {
+      let placeName = '当前位置';
+      let address = '';
+      let planLocationId: string | null = null;
+      if (target.kind === 'plan') {
+        placeName = target.location.name;
+        address = target.location.address;
+        planLocationId = target.location.id;
+      } else {
+        const geo = await reverseGeocode(pos.lat, pos.lng);
+        placeName = geo.name || '当前位置';
+        address = geo.address || '';
+      }
+
+      // 申请相册权限并选图
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (perm.status !== 'granted') {
+        Alert.alert('需要相册权限', '请在系统设置里允许访问相册，再来选图打卡。');
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        allowsMultipleSelection: true,
+        selectionLimit: 3,
+        quality: 0.7,
+      });
+      if (res.canceled || !res.assets?.length) return;
+
+      const uris = res.assets.map((a) => a.uri).slice(0, 3);
+      logDebug('photoCheckin:picked', { count: uris.length, place: placeName });
+      setPhotoCheckinTarget({ lat: pos.lat, lng: pos.lng, placeName, address, planLocationId });
+      setPickedImages(uris);
+      setPhotoNote('');
+      setPhotoModalOpen(true);
+    } finally {
+      setPickingImage(false);
+    }
+  }
+
+  /** 用户在 Modal 里点"打卡发布"：提交 checkin + post */
+  async function submitPhotoCheckin() {
+    if (!photoCheckinTarget || photoSubmitting) return;
+    setPhotoSubmitting(true);
+    try {
+      const t = photoCheckinTarget;
+      const noteTrim = photoNote.trim();
+      // 1. 写 checkin
+      const cr = await createCheckin(supabase, {
         user_id: userId,
         plan_id: plan.id,
-        plan_location_id: nearby.id,
-        place_name: nearby.name,
-        address: nearby.address,
-        lat: pos.lat,
-        lng: pos.lng,
-        checkin_type: 'manual',
+        plan_location_id: t.planLocationId,
+        place_name: t.placeName,
+        address: t.address,
+        lat: t.lat,
+        lng: t.lng,
+        checkin_type: t.planLocationId ? 'manual' : 'manual',
       });
+      if (cr.error) { Alert.alert('打卡失败', cr.error.message); return; }
+
+      // 2. 写 post（带图片）→ 出现在足迹动态里
+      const body = noteTrim
+        ? `📍 在「${t.placeName}」打卡\n${noteTrim}`
+        : `📍 在「${t.placeName}」打卡了`;
+      const pr = await createPostWithImages(supabase, userId, body, pickedImages, photoVisibility);
+      if (pr.error) {
+        // checkin 已经成功，post 失败仅给个温和提示
+        Alert.alert('打卡成功，但发布动态失败', pr.error.message);
+      }
+      setPhotoModalOpen(false);
+      setPickedImages([]);
+      setPhotoNote('');
+      setPhotoCheckinTarget(null);
       await reload();
+    } finally {
+      setPhotoSubmitting(false);
+    }
+  }
+
+  async function manualCheckin() {
+    if (manualCheckinLoading) return;
+    setManualCheckinLoading(true);
+    try {
+      // 打卡必须用实时位置（不能用 5 分钟缓存：用户可能已经从家走到了目的地）
+      const pos = await getCurrentPosition({ forceRefresh: true });
+      if (!pos) { Alert.alert('获取位置失败', '请确认已允许定位权限。'); return; }
+
+      const { checkins: cur } = await loadTodayCheckins(supabase, userId);
+      const target = pickNextCheckinTarget(pos, cur);
+
+      // 情况 A：当前 200m 内有一个还没打卡的计划地点 → 按 plan.locations 顺序优先打它
+      if (target.kind === 'plan') {
+        await createCheckin(supabase, {
+          user_id: userId,
+          plan_id: plan.id,
+          plan_location_id: target.location.id,
+          place_name: target.location.name,
+          address: target.location.address,
+          lat: pos.lat,
+          lng: pos.lng,
+          checkin_type: 'manual',
+        });
+        await reload();
+        return;
+      }
+
+      // 情况 B：200m 内有计划地点，但都已经打过 → 提示并停手
+      if (target.kind === 'all-checked') {
+        Alert.alert(
+          '附近的计划地点都已打卡',
+          `「${target.names.join('、')}」附近的计划地点你都已经打过卡啦，继续向下一个地点出发吧～`,
+        );
+        return;
+      }
+
+      // 情况 C：200m 内一个计划地点都没有 → 走"额外打卡"流程
+      Alert.alert(
+        '不在目标地点附近',
+        '你当前不在任何计划地点的 200 米范围内。\n\n到达目标地点后再打卡，或点击「额外打卡」记录当前位置。',
+        [
+          { text: '取消', style: 'cancel' },
+          {
+            text: '额外打卡',
+            onPress: async () => {
+              const geo = await reverseGeocode(pos.lat, pos.lng);
+              await createCheckin(supabase, {
+                user_id: userId,
+                plan_id: plan.id,
+                plan_location_id: null,
+                place_name: geo.name || '额外打卡',
+                address: geo.address || geo.name,
+                lat: pos.lat,
+                lng: pos.lng,
+                checkin_type: 'manual',
+              });
+              await reload();
+            },
+          },
+        ],
+      );
     } finally {
       setManualCheckinLoading(false);
     }
+  }
+
+  /**
+   * 删除一条打卡记录（用户在打卡列表里点"删除"）。
+   * 注意：删除"计划地点打卡"会让该地点重新变成"未打卡"，意味着用户如果还在 200m 范围内，
+   * 下一次手动打卡会重新打它（和需求 #1 一致）。
+   */
+  function handleDeleteCheckin(c: Checkin) {
+    Alert.alert(
+      '删除打卡记录',
+      `确认要删除「${c.place_name}」的打卡吗？删除后该地点会变回"未打卡"。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '删除',
+          style: 'destructive',
+          onPress: async () => {
+            const r = await deleteCheckin(supabase, c.id);
+            if (r.error) { Alert.alert('删除失败', r.error.message); return; }
+            // 用户主动删了打卡，说明他想"重置当天进度"——把已经触发过的匹配也复位
+            // 这样底部按钮会从"查看共同足迹的人"重新变回"完成今天 · 开始匹配"
+            setMatchingDone(false);
+            await reload();
+          },
+        },
+      ],
+    );
   }
 
   async function finishDay() {
@@ -191,12 +415,57 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
     setMatchingDone(true);
     setFinishing(false);
 
-    // 有新匹配：弹 "It's a Match" 浪漫弹窗
+    // 有新匹配。把"真新人"和"再次相遇"分开处理：
+    //   - 真新人 trulyNew：弹 "It's a Match" 浪漫弹窗（保留原来的高调体验）
+    //   - 再次相遇 reunited：弹普通 Alert "TA 已经在你的匹配列表里"
+    //   - 两者并存：浪漫弹窗只展示真新人；reunited 用 Alert 一次性带过
     if (dbg.newlyCreated.length > 0) {
+      const reunitedSet = new Set(dbg.reunited);
+      const trulyNewIds = dbg.newlyCreated.filter((id) => !reunitedSet.has(id));
+
+      // 拿所有相关用户的 profile 一次性查回来
       const { data: profiles } = await supabase
         .from('profiles').select('*').in('id', dbg.newlyCreated);
+      const profileMap: Record<string, Profile> = {};
+      for (const p of (profiles || []) as Profile[]) profileMap[p.id] = p;
+
+      // 情况 A：今天匹配到的人，全部都是"以前已经在我列表里的旧朋友" → 不弹浪漫弹窗，弹温和提示
+      if (trulyNewIds.length === 0 && dbg.reunited.length > 0) {
+        const names = dbg.reunited
+          .map((id) => profileMap[id]?.user_name || '一位老朋友')
+          .slice(0, 3)
+          .join('、');
+        const more = dbg.reunited.length > 3 ? ` 等 ${dbg.reunited.length} 位` : '';
+        Alert.alert(
+          '老朋友又遇见啦 🌸',
+          `${names}${more} 已经在你的匹配列表里啦～今天又一起去过相同的地方。`,
+          [
+            { text: '去看看', onPress: () => onGoMatches() },
+            { text: '好的', style: 'cancel' },
+          ],
+        );
+        return;
+      }
+
+      // 情况 B：有真新人 → 弹 "It's a Match"（如果同时还有 reunited 的，就在这之后追个轻提示）
+      const popupId = trulyNewIds[0];
+      const [ua, ub] = userId < popupId ? [userId, popupId] : [popupId, userId];
+      const { data: matchRow } = await supabase
+        .from('matches').select('id')
+        .eq('user_a', ua).eq('user_b', ub).eq('match_date', today)
+        .maybeSingle();
       const placeName = checkins[0]?.place_name || '你今天去过的地方';
-      setMatchPopup({ others: (profiles || []) as Profile[], placeName });
+      setMatchPopup({
+        others: trulyNewIds.map((id) => profileMap[id]).filter(Boolean) as Profile[],
+        placeName,
+        matchId: matchRow?.id || null,
+      });
+      if (dbg.reunited.length > 0) {
+        // 顺带告诉用户，今天还有几位是旧匹配重新出现
+        setTimeout(() => {
+          Alert.alert('顺带一提', `还有 ${dbg.reunited.length} 位老朋友也已在你的匹配列表里。`);
+        }, 600);
+      }
       return;
     }
 
@@ -255,7 +524,11 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
             )}
 
             <Pressable
-              onPress={() => { setMatchPopup(null); onGoMatches(); }}
+              onPress={() => {
+                const mid = matchPopup?.matchId || undefined;
+                setMatchPopup(null);
+                onGoMatches(mid);
+              }}
               style={({ pressed }) => [styles.matchPrimaryBtn, pressed && styles.pressed]}
             >
               <Text style={styles.matchPrimaryBtnText}>去打招呼 💬</Text>
@@ -266,6 +539,91 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
             >
               <Text style={styles.matchSecondaryBtnText}>稍后再说</Text>
             </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      {/* 📸 拍照打卡 Modal：选完图后让用户加文字描述并提交 */}
+      <Modal
+        visible={photoModalOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => !photoSubmitting && setPhotoModalOpen(false)}
+      >
+        <View style={styles.photoModalRoot}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => !photoSubmitting && setPhotoModalOpen(false)}
+          />
+          <View style={styles.photoModalCard}>
+            <Text style={styles.photoModalTitle}>📸 在这里打卡</Text>
+            {photoCheckinTarget && (
+              <Text style={styles.photoModalSub}>
+                {photoCheckinTarget.placeName}
+                {photoCheckinTarget.address ? ` · ${photoCheckinTarget.address}` : ''}
+              </Text>
+            )}
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 14 }}>
+              {pickedImages.map((uri, idx) => (
+                <View key={uri + idx} style={styles.photoThumbWrap}>
+                  <Image source={{ uri }} style={styles.photoThumb} contentFit="cover" />
+                </View>
+              ))}
+            </ScrollView>
+            <TextInput
+              style={styles.photoNoteInput}
+              placeholder="写一句话记录这一刻（可选）"
+              placeholderTextColor={C.muted}
+              value={photoNote}
+              onChangeText={setPhotoNote}
+              multiline
+              maxLength={200}
+              editable={!photoSubmitting}
+            />
+
+            {/* 可见性选择 */}
+            <Text style={styles.visLabel}>谁可以看到这条动态？</Text>
+            <View style={styles.visRow}>
+              {(
+                [
+                  { v: 'public' as PostVisibility, icon: '🌍', label: '全站可见', sub: '广场和主页都展示' },
+                  { v: 'profile' as PostVisibility, icon: '👤', label: '主页可见', sub: '不进广场，只在我主页' },
+                  { v: 'private' as PostVisibility, icon: '🔒', label: '仅自己', sub: '只有你能看到' },
+                ]
+              ).map((opt) => {
+                const active = photoVisibility === opt.v;
+                return (
+                  <Pressable
+                    key={opt.v}
+                    onPress={() => setPhotoVisibility(opt.v)}
+                    style={({ pressed }) => [styles.visChip, active && styles.visChipActive, pressed && styles.pressed]}
+                  >
+                    <Text style={[styles.visChipIcon, active && styles.visChipIconActive]}>{opt.icon}</Text>
+                    <Text style={[styles.visChipLabel, active && styles.visChipLabelActive]}>{opt.label}</Text>
+                    <Text style={[styles.visChipSub, active && styles.visChipSubActive]}>{opt.sub}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+              <Pressable
+                onPress={() => setPhotoModalOpen(false)}
+                disabled={photoSubmitting}
+                style={({ pressed }) => [styles.photoCancelBtn, pressed && styles.pressed, photoSubmitting && { opacity: 0.5 }]}
+              >
+                <Text style={styles.photoCancelBtnText}>取消</Text>
+              </Pressable>
+              <Pressable
+                onPress={submitPhotoCheckin}
+                disabled={photoSubmitting}
+                style={({ pressed }) => [styles.photoSubmitBtn, pressed && styles.pressed, photoSubmitting && { opacity: 0.6 }]}
+              >
+                {photoSubmitting
+                  ? <ActivityIndicator color="#fff" size="small" />
+                  : <Text style={styles.photoSubmitBtnText}>📍 打卡 + 发动态</Text>}
+              </Pressable>
+            </View>
           </View>
         </View>
       </Modal>
@@ -298,28 +656,48 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
         </View>
       )}
 
-      {/* 操作栏 */}
+      {/* 操作栏。匹配完成后追踪/手动打卡 disable + 变暗，拍照打卡隐藏。 */}
       <View style={styles.actionBar}>
         {!tracking ? (
-          <Pressable onPress={startTracking} style={({ pressed }) => [styles.primaryBtn, pressed && styles.pressed]}>
+          <Pressable
+            onPress={startTracking}
+            disabled={matchingDone}
+            style={({ pressed }) => [styles.primaryBtn, pressed && styles.pressed, matchingDone && styles.btnDimmed]}
+          >
             <Text style={styles.primaryBtnText}>📍 开始自动追踪</Text>
           </Pressable>
         ) : (
-          <Pressable onPress={stopTracking} style={({ pressed }) => [styles.outlineBtn, pressed && styles.pressed]}>
+          <Pressable
+            onPress={stopTracking}
+            disabled={matchingDone}
+            style={({ pressed }) => [styles.outlineBtn, pressed && styles.pressed, matchingDone && styles.btnDimmed]}
+          >
             <Text style={styles.outlineBtnText}>⏸ 暂停追踪</Text>
           </Pressable>
         )}
         <Pressable
           onPress={manualCheckin}
-          disabled={manualCheckinLoading}
-          style={({ pressed }) => [styles.secondaryBtn, pressed && styles.pressed, manualCheckinLoading && { opacity: 0.6 }]}
+          disabled={manualCheckinLoading || matchingDone}
+          style={({ pressed }) => [styles.secondaryBtn, pressed && styles.pressed, (manualCheckinLoading || matchingDone) && styles.btnDimmed]}
         >
           {manualCheckinLoading
             ? <ActivityIndicator color={C.text} size="small" />
             : <Text style={styles.secondaryBtnText}>✋ 手动打卡</Text>}
         </Pressable>
+        {/* 拍照打卡：匹配后整体隐藏 */}
+        {!matchingDone && (
+          <Pressable
+            onPress={startPhotoCheckin}
+            disabled={pickingImage || photoSubmitting}
+            style={({ pressed }) => [styles.photoBtn, pressed && styles.pressed, (pickingImage || photoSubmitting) && { opacity: 0.6 }]}
+          >
+            {pickingImage
+              ? <ActivityIndicator color="#fff" size="small" />
+              : <Text style={styles.photoBtnText}>📸 拍照打卡</Text>}
+          </Pressable>
+        )}
         <Pressable
-          onPress={matchingDone ? onGoMatches : finishDay}
+          onPress={matchingDone ? onGoTodayDone : finishDay}
           disabled={finishing}
           style={({ pressed }) => [
             (allChecked || matchingDone) ? styles.finishBtnActive : styles.finishBtn,
@@ -331,7 +709,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
             : (
               <Text style={(allChecked || matchingDone) ? styles.finishBtnActiveText : styles.finishBtnText}>
                 {matchingDone
-                  ? '🧑‍🤝‍🧑 匹配过的人'
+                  ? '👀 查看共同足迹的人'
                   : allChecked
                     ? '🎉 全部打卡完成，开始匹配 ✨'
                     : '完成今天 · 开始匹配 ✨'}
@@ -360,7 +738,20 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
                   </Text>
                 )}
               </View>
-              {done && <Text style={styles.doneTag}>✅ 已打卡</Text>}
+              {done ? (
+                <View style={styles.rowActions}>
+                  <Text style={styles.doneTag}>✅ 已打卡</Text>
+                  {matchedCheckin && !matchingDone && (
+                    <Pressable
+                      onPress={() => handleDeleteCheckin(matchedCheckin)}
+                      hitSlop={8}
+                      style={({ pressed }) => [styles.deleteBtn, pressed && styles.pressed]}
+                    >
+                      <Text style={styles.deleteBtnText}>删除</Text>
+                    </Pressable>
+                  )}
+                </View>
+              ) : null}
             </View>
           );
         })}
@@ -375,11 +766,40 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches }: Props) {
                   <Text style={styles.locName}>{c.place_name}</Text>
                   <Text style={styles.locAddr}>{new Date(c.checked_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</Text>
                 </View>
+                {!matchingDone && (
+                  <Pressable
+                    onPress={() => handleDeleteCheckin(c)}
+                    hitSlop={8}
+                    style={({ pressed }) => [styles.deleteBtn, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.deleteBtnText}>删除</Text>
+                  </Pressable>
+                )}
               </View>
             ))}
           </>
         )}
+
+        {/* ✨ 今日有打卡记录时，底部展示"生成分享卡"按钮 */}
+        {checkins.length > 0 && (
+          <Pressable
+            onPress={openShareCard}
+            style={({ pressed }) => [styles.shareCardBtn, pressed && styles.pressed]}
+          >
+            <Text style={styles.shareCardBtnText}>✨ 生成今日足迹卡 · 一键分享</Text>
+          </Pressable>
+        )}
       </ScrollView>
+
+      <DayShareCardModal
+        visible={shareCardOpen}
+        onClose={() => setShareCardOpen(false)}
+        date={today}
+        planTitle={plan.title}
+        checkins={checkins}
+        myProfile={myProfile}
+        photoUrls={todayPhotoUrls}
+      />
     </View>
   );
 }
@@ -397,6 +817,8 @@ const styles = StyleSheet.create({
   actionBar: { flexDirection: 'row', paddingHorizontal: 16, gap: 8, marginBottom: 12, flexWrap: 'wrap' },
   primaryBtn: { flex: 1, backgroundColor: C.primary, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
   primaryBtnText: { color: '#fff', fontWeight: '700', fontSize: 13 },
+  /** 匹配完成后用：把追踪/手动打卡按钮压低透明度，外观"变暗"且不可点 */
+  btnDimmed: { opacity: 0.4 },
   outlineBtn: { flex: 1, borderWidth: 2, borderColor: C.primary, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
   outlineBtnText: { color: C.primary, fontWeight: '700', fontSize: 13 },
   secondaryBtn: { flex: 1, backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
@@ -416,6 +838,9 @@ const styles = StyleSheet.create({
   locNameDone: { color: '#15803D' },
   locAddr: { fontSize: 12, color: C.muted, marginTop: 2 },
   doneTag: { fontSize: 11, color: '#22C55E', fontWeight: '700', backgroundColor: '#DCFCE7', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
+  rowActions: { alignItems: 'flex-end', gap: 6 },
+  deleteBtn: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: '#FCA5A5', backgroundColor: '#FEF2F2' },
+  deleteBtnText: { fontSize: 11, color: '#DC2626', fontWeight: '600' },
   extraRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.card, borderRadius: 12, padding: 12, marginBottom: 8, borderWidth: 1, borderColor: C.border, gap: 10 },
   extraIcon: { fontSize: 18 },
   checkinTime: { fontSize: 11, color: '#22C55E', marginTop: 2 },
@@ -437,6 +862,45 @@ const styles = StyleSheet.create({
   matchModalExtra: { fontSize: 13, color: C.primary, marginBottom: 14 },
   matchPrimaryBtn: { backgroundColor: C.primary, borderRadius: 14, paddingVertical: 14, paddingHorizontal: 32, marginTop: 8, alignSelf: 'stretch', alignItems: 'center' },
   matchPrimaryBtnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  // ===== 一日总结分享卡按钮（列表底部）=====
+  shareCardBtn: {
+    marginTop: 18,
+    marginBottom: 6,
+    backgroundColor: C.primary,
+    borderRadius: 14,
+    paddingVertical: 14,
+    alignItems: 'center',
+    shadowColor: C.primary,
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.18,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  shareCardBtnText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  // ===== 拍照打卡按钮 + Modal =====
+  photoBtn: { flex: 1, backgroundColor: '#0EA5E9', paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
+  photoBtnText: { color: '#fff', fontWeight: '700', fontSize: 13 },
+  photoModalRoot: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
+  photoModalCard: { backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, paddingBottom: 32 },
+  photoModalTitle: { fontSize: 18, fontWeight: '800', color: C.text },
+  photoModalSub: { fontSize: 13, color: C.muted, marginTop: 4 },
+  photoThumbWrap: { width: 100, height: 100, borderRadius: 12, overflow: 'hidden', marginRight: 8, backgroundColor: C.inputBg },
+  photoThumb: { width: '100%', height: '100%' },
+  photoNoteInput: { backgroundColor: C.inputBg, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10, fontSize: 14, color: C.text, minHeight: 60, maxHeight: 120, borderWidth: 1, borderColor: C.border, textAlignVertical: 'top' },
+  visLabel: { fontSize: 12, color: C.muted, fontWeight: '600', marginTop: 12, marginBottom: 6 },
+  visRow: { flexDirection: 'row', gap: 8 },
+  visChip: { flex: 1, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg, alignItems: 'center' },
+  visChipActive: { borderColor: C.primary, backgroundColor: '#FFF0F6' },
+  visChipIcon: { fontSize: 18 },
+  visChipIconActive: {},
+  visChipLabel: { fontSize: 12, fontWeight: '700', color: C.text, marginTop: 4 },
+  visChipLabelActive: { color: C.primary },
+  visChipSub: { fontSize: 10, color: C.muted, marginTop: 2, textAlign: 'center', lineHeight: 12 },
+  visChipSubActive: { color: C.primary },
+  photoCancelBtn: { flex: 1, paddingVertical: 12, borderRadius: 12, borderWidth: 1, borderColor: C.border, alignItems: 'center', backgroundColor: C.inputBg },
+  photoCancelBtnText: { color: C.text, fontSize: 14, fontWeight: '600' },
+  photoSubmitBtn: { flex: 2, paddingVertical: 12, borderRadius: 12, backgroundColor: C.primary, alignItems: 'center' },
+  photoSubmitBtnText: { color: '#fff', fontSize: 14, fontWeight: '700' },
   matchSecondaryBtn: { paddingVertical: 10, marginTop: 4 },
   matchSecondaryBtnText: { color: C.muted, fontSize: 14, fontWeight: '600' },
 });

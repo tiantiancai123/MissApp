@@ -69,6 +69,30 @@ export async function loadMyPlans(
   };
 }
 
+/** 加载用户今日的计划（如果有多份返回最新一份）；没有今日计划则返回 null */
+export async function loadTodayPlan(
+  supabase: SupabaseClient,
+  userId: string,
+  today: string,
+): Promise<{ plan: SavedPlan | null; error: Error | null }> {
+  const { data, error } = await supabase
+    .from('saved_plans')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('plan_date', today)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) return { plan: null, error };
+  if (!data) return { plan: null, error: null };
+  const { data: locs } = await supabase
+    .from('plan_locations')
+    .select('*')
+    .eq('plan_id', data.id)
+    .order('sort_order', { ascending: true });
+  return { plan: { ...data, locations: (locs as PlanLocation[]) || [] }, error: null };
+}
+
 export async function loadPlanById(
   supabase: SupabaseClient,
   planId: string,

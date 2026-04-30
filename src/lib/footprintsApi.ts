@@ -5,12 +5,21 @@ import { decode } from 'base64-arraybuffer';
 
 export const POST_IMAGES_BUCKET = 'post-images';
 
+/**
+ * 朋友圈动态的可见性：
+ *   - 'public'  广场（全站）可见 + 个人主页可见
+ *   - 'profile' 仅个人主页可见（不出现在广场 feed 里）
+ *   - 'private' 仅自己可见
+ */
+export type PostVisibility = 'public' | 'profile' | 'private';
+
 export type EnrichedPost = {
   id: string;
   author_id: string;
   author_name: string | null;
   body: string;
   created_at: string;
+  visibility: PostVisibility;
   imageUrls: string[];
   likeCount: number;
   likedByMe: boolean;
@@ -40,9 +49,28 @@ export async function loadEnrichedPosts(
   mode: 'feed' | 'mine' | 'user',
   targetUserId?: string,
 ): Promise<{ posts: EnrichedPost[]; error: Error | null }> {
-  let q = supabase.from('posts').select('id, author_id, body, created_at').order('created_at', { ascending: false }).limit(80);
-  if (mode === 'mine') q = q.eq('author_id', currentUserId);
-  else if (mode === 'user' && targetUserId) q = q.eq('author_id', targetUserId);
+  let q = supabase
+    .from('posts')
+    .select('id, author_id, body, visibility, created_at')
+    .order('created_at', { ascending: false })
+    .limit(80);
+
+  // 可见性过滤：
+  //   - mode='mine'：自己的所有动态都看得到（含 private）
+  //   - mode='feed'：广场只看 public
+  //   - mode='user'：访问别人主页时看得到 public + profile（看不到 private）
+  if (mode === 'mine') {
+    q = q.eq('author_id', currentUserId);
+  } else if (mode === 'user' && targetUserId) {
+    if (targetUserId === currentUserId) {
+      q = q.eq('author_id', targetUserId);
+    } else {
+      q = q.eq('author_id', targetUserId).in('visibility', ['public', 'profile']);
+    }
+  } else {
+    q = q.eq('visibility', 'public');
+  }
+
   const { data: posts, error: pe } = await q;
   if (pe) return { posts: [], error: pe };
   if (!posts?.length) return { posts: [], error: null };
@@ -108,6 +136,7 @@ export async function loadEnrichedPosts(
       author_name: authors[p.author_id] ?? null,
       body: p.body,
       created_at: p.created_at,
+      visibility: ((p as any).visibility as PostVisibility) || 'public',
       imageUrls: imgs.map((i) => publicUrl(supabase, i.storage_path)),
       likeCount: likes.length,
       likedByMe: likes.includes(currentUserId),
@@ -203,13 +232,14 @@ export async function createPostWithImages(
   authorId: string,
   body: string,
   imageUris: string[],
+  visibility: PostVisibility = 'public',
 ): Promise<{ error: Error | null }> {
   const text = body.trim();
   if (!text && imageUris.length === 0) return { error: new Error('请填写文字或添加至少一张图片') };
 
   const { data: post, error: insErr } = await supabase
     .from('posts')
-    .insert({ author_id: authorId, body: text })
+    .insert({ author_id: authorId, body: text, visibility })
     .select('id')
     .single();
   if (insErr || !post) return { error: insErr || new Error('发布失败') };

@@ -71,6 +71,28 @@ export async function loadCheckinsByPlan(
   return { checkins: (data as Checkin[]) || [], error: error as Error | null };
 }
 
+/** 加载用户在指定时间起以来的去过地点数（distinct，按 500m 半径去重） */
+export async function loadCheckinsCountSince(
+  supabase: SupabaseClient,
+  userId: string,
+  sinceISODate: string,
+): Promise<number> {
+  const { data, error } = await supabase
+    .from('checkins')
+    .select('lat, lng')
+    .eq('user_id', userId)
+    .gte('checked_at', sinceISODate);
+  if (error || !data) return 0;
+  // 按 500m 半径去重，避免同一地点反复打卡时统计虚高
+  const distinct: { lat: number; lng: number }[] = [];
+  for (const c of data as { lat: number; lng: number }[]) {
+    if (!distinct.some((d) => distanceMeters(d.lat, d.lng, c.lat, c.lng) < 500)) {
+      distinct.push(c);
+    }
+  }
+  return distinct.length;
+}
+
 export async function deleteCheckin(
   supabase: SupabaseClient,
   checkinId: string,
