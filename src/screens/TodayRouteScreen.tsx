@@ -31,9 +31,15 @@ const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', mu
 /** 抽出给首屏 hydrate 与 updateMap 复用（避免 hydrate 时再建一套 map 拼装逻辑分叉） */
 function buildRouteMapHtml(p: SavedPlan, list: Checkin[]): string {
   const doneIds = new Set(list.map((c) => c.plan_location_id).filter(Boolean));
+  const planLocs = p.locations.map((l) => ({ lat: l.lat, lng: l.lng, name: l.name, done: doneIds.has(l.id) }));
+  // 尚无打卡点时以「计划第一项」居中，避免 buildMapHtml 默认落在北京
+  const first = p.locations[0];
+  const center =
+    list.length === 0 && first ? { lat: first.lat, lng: first.lng } : undefined;
   return buildMapHtml({
     checkins: list.map((c) => ({ lat: c.lat, lng: c.lng, name: c.place_name, type: c.checkin_type })),
-    planLocations: p.locations.map((l) => ({ lat: l.lat, lng: l.lng, name: l.name, done: doneIds.has(l.id) })),
+    planLocations: planLocs,
+    center,
   });
 }
 
@@ -53,21 +59,22 @@ type Props = {
 
 export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayDone }: Props) {
   /**
-   * 首屏 hydrate：首页 prewarmHub 已与 loadTodayCheckins 并行拉过一次，
-   * 若 cacheDay 仍为「今天」，直接铺满打卡 + 地图，不再整页转圈。（lazy initialState 只吃 mount 当帧一次）
+   * 首屏 0 转圈：永远不拦全屏 ActivityIndicator。
+   *   - 有 hub 当日缓存 → 直接满数据；
+   *   - 无缓存 → 用「计划地点 + 空打卡」立刻拼一版地图 HTML，WebView 当场开画，
+   *     等 reload() 静默回来再换成带打卡点的图（与微信先进壳子再填数据一致）。
    */
   const today = new Date().toISOString().slice(0, 10);
   const [checkins, setCheckins] = useState<Checkin[]>(() =>
     getStaleTodayCheckinsForCalendarDay(userId, new Date().toISOString().slice(0, 10)) ?? [],
   );
-  const [loading, setLoading] = useState(
-    () => getStaleTodayCheckinsForCalendarDay(userId, new Date().toISOString().slice(0, 10)) === null,
-  );
   const [tracking, setTracking] = useState(false);
-  const [mapHtml, setMapHtml] = useState(() => {
-    const ck = getStaleTodayCheckinsForCalendarDay(userId, new Date().toISOString().slice(0, 10));
-    return ck !== null ? buildRouteMapHtml(plan, ck) : '';
-  });
+  const [mapHtml, setMapHtml] = useState(() =>
+    buildRouteMapHtml(
+      plan,
+      getStaleTodayCheckinsForCalendarDay(userId, new Date().toISOString().slice(0, 10)) ?? [],
+    ),
+  );
   const [finishing, setFinishing] = useState(false);
   const [lastAutoName, setLastAutoName] = useState<string | null>(null);
   const [matchingDone, setMatchingDone] = useState(false);
@@ -90,7 +97,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
   }
 
   useEffect(() => {
-    reload().then(() => setLoading(false));
+    reload().catch(() => {});
   }, [reload]);
 
   useEffect(() => {
@@ -506,8 +513,6 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
   const checkedLocIds = new Set(checkins.map((c) => c.plan_location_id).filter(Boolean));
   const allChecked = plan.locations.length > 0 && plan.locations.every((loc) => checkedLocIds.has(loc.id));
 
-  if (loading) return <View style={styles.center}><ActivityIndicator color={C.primary} /></View>;
-
   return (
     <View style={styles.root}>
       {/* It's a Match! 弹窗 */}
@@ -663,16 +668,10 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
         </View>
       </View>
 
-      {/* 地图 */}
-      {mapHtml ? (
-        <View style={styles.mapWrap}>
-          <WebView source={{ html: mapHtml }} style={styles.map} scrollEnabled={false} />
-        </View>
-      ) : (
-        <View style={[styles.mapWrap, styles.center]}>
-          <Text style={styles.muted}>打卡后地图将显示路线</Text>
-        </View>
-      )}
+      {/* 地图（首屏必有 HTML：含计划点或未打卡时的空路线，避免空白占位） */}
+      <View style={styles.mapWrap}>
+        <WebView source={{ html: mapHtml }} style={styles.map} scrollEnabled={false} />
+      </View>
 
       {/* 操作栏。匹配完成后追踪/手动打卡 disable + 变暗，拍照打卡隐藏。 */}
       <View style={styles.actionBar}>
