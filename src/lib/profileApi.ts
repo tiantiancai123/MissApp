@@ -11,6 +11,22 @@ export type Profile = {
   created_at: string;
 };
 
+/** 列表/卡片里自带的资料快照，用于个人主页秒开抬头区 */
+export type ProfileHeroPrefetch = Partial<Pick<Profile, 'user_name' | 'avatar_url' | 'bio' | 'visibility'>>;
+
+/** 快照 → 占位 Profile（id 必填；服务端 loadProfile 回来后再覆盖） */
+export function profileFromHeroPrefetch(userId: string, hero: ProfileHeroPrefetch | null | undefined): Profile | null {
+  if (!hero) return null;
+  return {
+    id: userId,
+    user_name: hero.user_name ?? null,
+    avatar_url: hero.avatar_url ?? null,
+    bio: hero.bio ?? null,
+    visibility: hero.visibility ?? 'public',
+    created_at: '',
+  };
+}
+
 export async function loadProfile(
   supabase: SupabaseClient,
   userId: string,

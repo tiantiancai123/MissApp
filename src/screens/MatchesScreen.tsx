@@ -14,7 +14,17 @@ import {
 } from '../lib/matchApi';
 import { getStaleMatchesCache, prewarmMatches, prewarmChatMessages } from '../lib/matchesCache';
 import { getMessagesCacheEntry, setMessagesCache } from '../lib/messagesCache';
-import type { Profile } from '../lib/profileApi';
+import type { Profile, ProfileHeroPrefetch } from '../lib/profileApi';
+
+function matchProfileToHero(p: Profile | null | undefined): ProfileHeroPrefetch | undefined {
+  if (!p) return undefined;
+  return {
+    user_name: p.user_name,
+    avatar_url: p.avatar_url,
+    bio: p.bio,
+    visibility: p.visibility,
+  };
+}
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
 import { UserProfileScreen } from './UserProfileScreen';
 
@@ -74,6 +84,16 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [viewingProfileId, setViewingProfileId] = useState<string | null>(null);
+  const [viewingProfileHero, setViewingProfileHero] = useState<ProfileHeroPrefetch | null>(null);
+
+  const openUserProfile = (targetId: string, hero?: ProfileHeroPrefetch | null) => {
+    setViewingProfileId(targetId);
+    setViewingProfileHero(hero ?? null);
+  };
+  const closeUserProfile = () => {
+    setViewingProfileId(null);
+    setViewingProfileHero(null);
+  };
   const flatRef = useRef<FlatList>(null);
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
 
@@ -443,7 +463,14 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
 
   // 看对方主页
   if (viewingProfileId) {
-    return <UserProfileScreen userId={viewingProfileId} currentUserId={userId} onBack={() => setViewingProfileId(null)} />;
+    return (
+      <UserProfileScreen
+        userId={viewingProfileId}
+        currentUserId={userId}
+        initialHero={viewingProfileHero ?? undefined}
+        onBack={closeUserProfile}
+      />
+    );
   }
 
   // 聊天界面
@@ -456,7 +483,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
             <Text style={styles.backText}>‹ 返回</Text>
           </Pressable>
           <Pressable
-            onPress={() => setViewingProfileId(activeMatch.other_user_id)}
+            onPress={() => openUserProfile(activeMatch.other_user_id, matchProfileToHero(other))}
             style={styles.chatHeaderInner}
           >
             {other?.avatar_url
@@ -537,7 +564,12 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
                 return (
                   <View style={[styles.msgRow, isMine && styles.msgRowMine]}>
                     {!isMine && (
-                      <Pressable onPress={() => setViewingProfileId(item.sender_id)}>{avatar}</Pressable>
+                      <Pressable
+                        onPress={() => openUserProfile(item.sender_id, {
+                          user_name: item.sender_name,
+                          avatar_url: item.sender_avatar,
+                        })}
+                      >{avatar}</Pressable>
                     )}
                     <View style={[styles.bubbleWrap, isMine && styles.bubbleWrapMine, { maxWidth: '80%' }]}>
                       <View style={styles.inviteCard}>
@@ -568,7 +600,12 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
               return (
                 <View style={[styles.msgRow, isMine && styles.msgRowMine]}>
                   {!isMine && (
-                    <Pressable onPress={() => setViewingProfileId(item.sender_id)}>{avatar}</Pressable>
+                    <Pressable
+                      onPress={() => openUserProfile(item.sender_id, {
+                        user_name: item.sender_name,
+                        avatar_url: item.sender_avatar,
+                      })}
+                    >{avatar}</Pressable>
                   )}
                   <View style={[styles.bubbleWrap, isMine && styles.bubbleWrapMine]}>
                     <View style={[styles.bubble, isMine && styles.bubbleMine]}>
@@ -722,7 +759,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
       >
         {headTapOpensProfile ? (
           <Pressable
-            onPress={() => setViewingProfileId(item.other_user_id)}
+            onPress={() => openUserProfile(item.other_user_id, matchProfileToHero(p))}
             hitSlop={6}
           >
             {Avatar}
@@ -824,7 +861,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     const acting = actingRequestId === m.id;
     return (
       <View style={styles.matchCard}>
-        <Pressable onPress={() => setViewingProfileId(m.other_user_id)} hitSlop={6}>
+        <Pressable onPress={() => openUserProfile(m.other_user_id, matchProfileToHero(p))} hitSlop={6}>
           {p?.avatar_url
             ? <Image source={{ uri: p.avatar_url }} style={styles.matchAvatarImg} />
             : <View style={styles.matchAvatar}>
@@ -863,7 +900,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     const acting = actingRequestId === m.id;
     return (
       <View style={styles.matchCard}>
-        <Pressable onPress={() => setViewingProfileId(m.other_user_id)} hitSlop={6}>
+        <Pressable onPress={() => openUserProfile(m.other_user_id, matchProfileToHero(p))} hitSlop={6}>
           {p?.avatar_url
             ? <Image source={{ uri: p.avatar_url }} style={styles.matchAvatarImg} />
             : <View style={styles.matchAvatar}>

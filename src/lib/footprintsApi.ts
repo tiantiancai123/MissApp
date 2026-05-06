@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as FileSystem from 'expo-file-system';
 import { decode } from 'base64-arraybuffer';
+import type { Profile } from './profileApi';
 
 export const POST_IMAGES_BUCKET = 'post-images';
 
@@ -17,6 +18,11 @@ export type EnrichedPost = {
   id: string;
   author_id: string;
   author_name: string | null;
+  /** 从 profiles 表带出；Feed 卡片「点头像→个人主页」可秒显 */
+  author_avatar_url: string | null;
+  author_bio: string | null;
+  /** 与 Profile.visibility 对齐，用于快照首帧避免闪错隐身提示 */
+  author_visibility: Profile['visibility'];
   body: string;
   created_at: string;
   visibility: PostVisibility;
@@ -35,6 +41,26 @@ export type EnrichedPost = {
 function publicUrl(supabase: SupabaseClient, storagePath: string): string {
   const { data } = supabase.storage.from(POST_IMAGES_BUCKET).getPublicUrl(storagePath);
   return data.publicUrl;
+}
+
+type AuthorFields = {
+  user_name: string | null;
+  avatar_url: string | null;
+  bio: string | null;
+  visibility: Profile['visibility'];
+};
+
+function authorPageMap(rows: { id: string; user_name: string | null; avatar_url?: string | null; bio?: string | null; visibility?: string | null }[] | null): Record<string, AuthorFields> {
+  const m: Record<string, AuthorFields> = {};
+  for (const r of rows || []) {
+    m[r.id] = {
+      user_name: r.user_name,
+      avatar_url: r.avatar_url ?? null,
+      bio: r.bio ?? null,
+      visibility: r.visibility === 'hidden' ? 'hidden' : 'public',
+    };
+  }
+  return m;
 }
 
 function profileMap(rows: { id: string; user_name: string | null }[] | null): Record<string, string | null> {
@@ -82,7 +108,7 @@ export async function loadEnrichedPosts(
     supabase.from('post_images').select('post_id, storage_path, sort_order').in('post_id', postIds),
     supabase.from('post_likes').select('post_id, user_id').in('post_id', postIds),
     supabase.from('post_comments').select('id, post_id, user_id, body, created_at').in('post_id', postIds).order('created_at', { ascending: true }),
-    supabase.from('profiles').select('id, user_name').in('id', authorIds),
+    supabase.from('profiles').select('id, user_name, avatar_url, bio, visibility').in('id', authorIds),
   ]);
 
   if (imgRes.error) return { posts: [], error: imgRes.error };
@@ -90,7 +116,7 @@ export async function loadEnrichedPosts(
   if (commentsRes.error) return { posts: [], error: commentsRes.error };
   if (profRes.error) return { posts: [], error: profRes.error };
 
-  const authors = profileMap(profRes.data);
+  const authors = authorPageMap(profRes.data);
   const commentUserIds = [...new Set((commentsRes.data || []).map((c) => c.user_id))];
   let commentProfiles: Record<string, string | null> = {};
   if (commentUserIds.length) {
@@ -130,10 +156,14 @@ export async function loadEnrichedPosts(
   const enriched: EnrichedPost[] = posts.map((p) => {
     const imgs = imagesByPost.get(p.id) || [];
     const likes = likesByPost.get(p.id) || [];
+    const ap = authors[p.author_id];
     return {
       id: p.id,
       author_id: p.author_id,
-      author_name: authors[p.author_id] ?? null,
+      author_name: ap?.user_name ?? null,
+      author_avatar_url: ap?.avatar_url ?? null,
+      author_bio: ap?.bio ?? null,
+      author_visibility: ap?.visibility ?? 'public',
       body: p.body,
       created_at: p.created_at,
       visibility: ((p as any).visibility as PostVisibility) || 'public',

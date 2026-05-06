@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
-import { loadProfile, type Profile } from '../lib/profileApi';
+import { loadProfile, profileFromHeroPrefetch, type Profile, type ProfileHeroPrefetch } from '../lib/profileApi';
 import { loadEnrichedPosts, type EnrichedPost } from '../lib/footprintsApi';
 
 const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', muted: '#8B6B78', border: '#FBCFE8', inputBg: '#FFF5F9' };
@@ -11,42 +11,51 @@ type Props = {
   userId: string;
   currentUserId?: string;
   onBack: () => void;
+  /** Feed 等处点进来的资料快照 → 抬头区瞬时渲染，再等下方 Tab 数据 */
+  initialHero?: ProfileHeroPrefetch | null;
 };
 
 type RecentPlace = { place_name: string; checked_at: string };
 
-export function UserProfileScreen({ userId, currentUserId, onBack }: Props) {
-  const [profile, setProfile] = useState<Profile | null>(null);
+export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }: Props) {
+  const [profile, setProfile] = useState<Profile | null>(() => profileFromHeroPrefetch(userId, initialHero));
   const [places, setPlaces] = useState<RecentPlace[]>([]);
   const [posts, setPosts] = useState<EnrichedPost[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [extrasLoading, setExtrasLoading] = useState(true);
+
   const [tab, setTab] = useState<'places' | 'posts'>('places');
 
   useEffect(() => {
+    let alive = true;
     (async () => {
-      const { profile: p } = await loadProfile(supabase, userId);
-      setProfile(p);
+      setExtrasLoading(true);
+      try {
+        const sevenDaysAgo = new Date();
+        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
-      const sevenDaysAgo = new Date(); sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-      const { data } = await supabase
-        .from('checkins')
-        .select('place_name, checked_at')
-        .eq('user_id', userId)
-        .not('plan_location_id', 'is', null)
-        .gte('checked_at', sevenDaysAgo.toISOString())
-        .order('checked_at', { ascending: false })
-        .limit(20);
-      setPlaces((data || []) as RecentPlace[]);
+        const [{ profile: p }, chkRes, { posts: userPosts }] = await Promise.all([
+          loadProfile(supabase, userId),
+          supabase
+            .from('checkins')
+            .select('place_name, checked_at')
+            .eq('user_id', userId)
+            .not('plan_location_id', 'is', null)
+            .gte('checked_at', sevenDaysAgo.toISOString())
+            .order('checked_at', { ascending: false })
+            .limit(20),
+          loadEnrichedPosts(supabase, currentUserId || userId, 'user', userId),
+        ]);
+        if (!alive) return;
 
-      // 朋友圈
-      const { posts: userPosts } = await loadEnrichedPosts(supabase, currentUserId || userId, 'user', userId);
-      setPosts(userPosts);
-
-      setLoading(false);
+        setProfile(p);
+        setPlaces((chkRes.data || []) as RecentPlace[]);
+        setPosts(userPosts);
+      } finally {
+        if (alive) setExtrasLoading(false);
+      }
     })();
+    return () => { alive = false; };
   }, [userId, currentUserId]);
-
-  if (loading) return <View style={styles.center}><ActivityIndicator color={C.primary} /></View>;
 
   const hidden = profile?.visibility === 'hidden';
 
@@ -81,7 +90,6 @@ export function UserProfileScreen({ userId, currentUserId, onBack }: Props) {
           </View>
         ) : (
           <>
-            {/* Tab */}
             <View style={styles.tabBar}>
               <Pressable onPress={() => setTab('places')} style={[styles.tab, tab === 'places' && styles.tabActive]}>
                 <Text style={[styles.tabText, tab === 'places' && styles.tabTextActive]}>去过的地方 ({places.length})</Text>
@@ -91,7 +99,12 @@ export function UserProfileScreen({ userId, currentUserId, onBack }: Props) {
               </Pressable>
             </View>
 
-            {tab === 'places' ? (
+            {extrasLoading ? (
+              <View style={styles.tabLoading}>
+                <ActivityIndicator color={C.primary} />
+                <Text style={styles.tabLoadingText}>加载中…</Text>
+              </View>
+            ) : tab === 'places' ? (
               places.length === 0 ? (
                 <View style={styles.emptyBox}>
                   <Text style={styles.emptyText}>对方最近还没有打卡记录</Text>
@@ -162,6 +175,9 @@ const styles = StyleSheet.create({
   tabActive: { backgroundColor: C.card, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.05, shadowRadius: 2, elevation: 1 },
   tabText: { fontSize: 13, fontWeight: '600', color: C.muted },
   tabTextActive: { color: C.primary },
+
+  tabLoading: { paddingVertical: 28, alignItems: 'center', gap: 8 },
+  tabLoadingText: { fontSize: 12, color: C.muted },
 
   placeRow: { flexDirection: 'row', backgroundColor: C.card, borderRadius: 12, padding: 12, marginBottom: 8, borderWidth: 1, borderColor: C.border, alignItems: 'center', gap: 10 },
   placeDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: C.primary },

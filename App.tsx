@@ -21,6 +21,8 @@ import { EditProfileScreen } from './src/screens/EditProfileScreen';
 import { HubScreen } from './src/screens/HubScreen';
 import { DayPlanScreen } from './src/screens/DayPlanScreen';
 import { TodayCompletedScreen } from './src/screens/TodayCompletedScreen';
+import { UserProfileScreen } from './src/screens/UserProfileScreen';
+import type { ProfileHeroPrefetch } from './src/lib/profileApi';
 import { prewarmHub, clearHubCache } from './src/lib/hubCache';
 import { prewarmMatches, clearMatchesCache } from './src/lib/matchesCache';
 import { clearMessagesCache } from './src/lib/messagesCache';
@@ -191,6 +193,8 @@ function AppInner() {
    *   - 'todayDone'：从"今日总结"页里点击"今日出游计划"卡片进入 → 返回时回今日总结页
    */
   const [todayRouteOrigin, setTodayRouteOrigin] = useState<'hub' | 'planDetail' | 'todayDone'>('hub');
+  /** 朋友圈叠在个人主页上；带 hero 快照点头像秒显 */
+  const [footprintsProfileView, setFootprintsProfileView] = useState<{ id: string; hero: ProfileHeroPrefetch } | null>(null);
   const [savedPlans, setSavedPlans] = useState<SavedPlan[]>([]);
   const [activePlanId, setActivePlanId] = useState<string | null>(null);
   const [activePlan, setActivePlan] = useState<SavedPlan | null>(null);
@@ -370,7 +374,20 @@ function AppInner() {
   return (
     <SafeAreaView style={styles.safe}>
       {isAuthed && authedScreen === 'footprints' && authUserId ? (
-        <FootprintsScreen userId={authUserId} onBack={() => setAuthedScreen('hub')} />
+        footprintsProfileView ? (
+          <UserProfileScreen
+            userId={footprintsProfileView.id}
+            currentUserId={authUserId}
+            initialHero={footprintsProfileView.hero}
+            onBack={() => setFootprintsProfileView(null)}
+          />
+        ) : (
+          <FootprintsScreen
+            userId={authUserId}
+            onBack={() => { setFootprintsProfileView(null); setAuthedScreen('hub'); }}
+            onOpenUserProfile={(id, hero) => setFootprintsProfileView({ id, hero })}
+          />
+        )
       ) : isAuthed && authedScreen === 'matches' && authUserId ? (
         <MatchesScreen
           userId={authUserId}

@@ -25,6 +25,7 @@ import {
   toggleLike,
   type EnrichedPost,
 } from '../lib/footprintsApi';
+import type { ProfileHeroPrefetch } from '../lib/profileApi';
 
 const C = {
   bg: '#FFF1F5',
@@ -40,6 +41,8 @@ const C = {
 type Props = {
   userId: string;
   onBack: () => void;
+  /** 点击他人/自己头像昵称 → 打开个人主页（自带 hero 快照秒显抬头区） */
+  onOpenUserProfile?: (targetUserId: string, hero: ProfileHeroPrefetch) => void;
 };
 
 function confirmAction(title: string, message: string, onConfirm: () => void) {
@@ -64,7 +67,7 @@ function formatTime(iso: string): string {
   }
 }
 
-export function FootprintsScreen({ userId, onBack }: Props) {
+export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
   const [tab, setTab] = useState<'feed' | 'mine'>('feed');
   const [posts, setPosts] = useState<EnrichedPost[]>([]);
   const [loading, setLoading] = useState(true);
@@ -218,13 +221,30 @@ export function FootprintsScreen({ userId, onBack }: Props) {
     return (
       <View style={styles.postCard}>
         <View style={styles.postHead}>
-          <View style={styles.avatar}>
-            <Text style={styles.avatarText}>{name.slice(0, 1).toUpperCase()}</Text>
-          </View>
-          <View style={styles.postHeadText}>
-            <Text style={styles.authorName}>{name}</Text>
-            <Text style={styles.timeText}>{formatTime(item.created_at)}</Text>
-          </View>
+          <Pressable
+            disabled={!onOpenUserProfile}
+            onPress={() =>
+              onOpenUserProfile?.(item.author_id, {
+                user_name: item.author_name,
+                avatar_url: item.author_avatar_url,
+                bio: item.author_bio,
+                visibility: item.author_visibility,
+              })}
+            style={({ pressed }) => [styles.postHeadUser, pressed && styles.pressed]}
+            hitSlop={4}
+          >
+            <View style={styles.avatar}>
+              {item.author_avatar_url ? (
+                <Image source={{ uri: item.author_avatar_url }} style={styles.avatarImg} contentFit="cover" />
+              ) : (
+                <Text style={styles.avatarText}>{name.slice(0, 1).toUpperCase()}</Text>
+              )}
+            </View>
+            <View style={styles.postHeadText}>
+              <Text style={styles.authorName}>{name}</Text>
+              <Text style={styles.timeText}>{formatTime(item.created_at)}</Text>
+            </View>
+          </Pressable>
           {isOwn ? (
             <Pressable
               onPress={() => onDeletePost(item.id)}
@@ -450,6 +470,7 @@ const styles = StyleSheet.create({
     borderColor: C.border,
   },
   postHead: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
+  postHeadUser: { flexDirection: 'row', alignItems: 'center', flex: 1 },
   avatar: {
     width: 40,
     height: 40,
@@ -457,7 +478,9 @@ const styles = StyleSheet.create({
     backgroundColor: '#FBCFE8',
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
   },
+  avatarImg: { width: 40, height: 40, borderRadius: 20 },
   avatarText: { fontSize: 16, fontWeight: '700', color: C.primary },
   postHeadText: { marginLeft: 10, flex: 1 },
   authorName: { fontSize: 16, fontWeight: '700', color: C.text },
