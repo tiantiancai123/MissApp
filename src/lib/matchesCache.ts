@@ -1,5 +1,6 @@
 import { supabase } from './supabase';
-import { loadMyMatches, type Match } from './matchApi';
+import { loadMyMatches, loadMessages, type Match } from './matchApi';
+import { getMessagesCache, setMessagesCache } from './messagesCache';
 
 /**
  * MatchesScreen 的内存级预热缓存。
@@ -62,6 +63,10 @@ export async function prewarmMatches(
       const fresh: MatchesCacheData = { matches, loadedAt: Date.now() };
       cache = fresh;
       cacheUserId = userId;
+      // 拿到匹配列表后立刻在后台预取 Top5 聊天记录（fire-and-forget）：
+      // 这样用户从登录 → Hub → 我的伯乐整个路径里，消息缓存早已填好，
+      // 点进任意聊天都能 0ms 出消息列表，体感和微信一致。
+      prewarmChatMessages(matches).catch(() => {});
       return fresh;
     } catch {
       return null;
@@ -70,6 +75,42 @@ export async function prewarmMatches(
 
   inflight = promise.finally(() => { inflight = null; });
   return promise;
+}
+
+/**
+ * 把最近活跃的 Top N 聊天记录预取到 messagesCache。
+ *
+ * 微信"点击即进"的核心原理：打开 MatchesScreen / 登录时，把最常用的聊天记录
+ * 悄悄预取好；等用户点进去时 messagesCache 已命中，渲染 0ms。
+ *
+ * 规则：
+ *   - 跳过状态为 pending 的好友请求（进不了聊天界面，没意义）
+ *   - 按 last_message.created_at 降序取 Top N（最近活跃的对话）
+ *   - 已有缓存的 matchId 直接跳过（不重复拉）
+ *   - 并行 fetch，任意一条失败不影响其他
+ */
+export async function prewarmChatMessages(
+  matches: Match[],
+  limit = 5,
+): Promise<void> {
+  const sorted = [...matches]
+    .filter((m) => m.friend_status !== 'pending') // 待审好友请求进不去聊天
+    .sort((a, b) => {
+      const aTime = a.last_message?.created_at ?? a.created_at;
+      const bTime = b.last_message?.created_at ?? b.created_at;
+      return bTime.localeCompare(aTime); // 最近活跃优先
+    })
+    .slice(0, limit)
+    .filter((m) => !getMessagesCache(m.id)); // 已缓存的跳过
+
+  if (sorted.length === 0) return;
+
+  await Promise.allSettled(
+    sorted.map(async (m) => {
+      const { messages } = await loadMessages(supabase, m.id);
+      if (messages.length > 0) setMessagesCache(m.id, messages);
+    }),
+  );
 }
 
 /** 退登 / 切账号时清掉。 */

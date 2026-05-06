@@ -12,8 +12,8 @@ import {
   acceptFriendRequest, declineFriendRequest,
   type Match, type Message,
 } from '../lib/matchApi';
-import { getStaleMatchesCache, prewarmMatches } from '../lib/matchesCache';
-import { getMessagesCache, setMessagesCache } from '../lib/messagesCache';
+import { getStaleMatchesCache, prewarmMatches, prewarmChatMessages } from '../lib/matchesCache';
+import { getMessagesCacheEntry, setMessagesCache } from '../lib/messagesCache';
 import type { Profile } from '../lib/profileApi';
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
 import { UserProfileScreen } from './UserProfileScreen';
@@ -96,11 +96,12 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   const today = new Date().toISOString().slice(0, 10);
 
   const loadMatches = useCallback(async () => {
-    // 走 prewarmMatches({ force: true })：内部仍是 loadMyMatches，但顺手把
-    // 最新结果写回 matchesCache，下次切屏回来又能秒显。
     const fresh = await prewarmMatches(userId, { force: true });
     const list = fresh?.matches ?? [];
     setMatches(list);
+    // 下拉刷新后列表变化（新对话/消息顺序变），重新预取 Top5 聊天记录；
+    // prewarmChatMessages 内部会跳过已缓存的 matchId，只补缺口，不重复拉。
+    prewarmChatMessages(list).catch(() => {});
     return list;
   }, [userId]);
 
@@ -135,12 +136,14 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     }
     setActiveMatch(match);
 
-    // ---- 1. 先吃内存缓存：之前进过这个聊天就直接出消息列表 → 体感"秒开"
-    const cached = getMessagesCache(match.id);
-    if (cached) {
-      setMessages(cached);
+    // ---- 1. 先吃内存缓存（含新鲜度信息）
+    const cacheEntry = getMessagesCacheEntry(match.id);
+    if (cacheEntry) {
+      // 命中：立刻渲染，0ms 出消息列表（预取命中路径，体感同微信）
+      setMessages(cacheEntry.messages);
       setMsgLoading(false);
     } else {
+      // 未命中：走正常 loading 流程（首次且预取还没完成的极少路径）
       setMessages([]);
       setMsgLoading(true);
     }
@@ -149,12 +152,16 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     setMatches((prev) => prev.map((m) => m.id === match.id ? { ...m, unread: 0 } : m));
     markMatchRead(supabase, match.id, userId).catch(() => {});
 
-    // ---- 3. 后台拉最新消息（即使有缓存也再拉一次同步）+ timeline，互不阻塞
-    loadMessages(supabase, match.id).then(({ messages: list }) => {
-      setMessages(list);
-      setMessagesCache(match.id, list);
-      setMsgLoading(false);
-    });
+    // ---- 3. 后台拉最新消息：
+    //   - 缓存"新鲜"（30s 内预取的）→ 跳过 reload，省一个 RTT；Realtime 会推增量
+    //   - 缓存"陈旧" / 无缓存 → 后台静默更新一次保持最终一致性
+    if (!cacheEntry || !cacheEntry.fresh) {
+      loadMessages(supabase, match.id).then(({ messages: list }) => {
+        setMessages(list);
+        setMessagesCache(match.id, list);
+        setMsgLoading(false);
+      });
+    }
     loadMatchTimeline(supabase, match).then(setTimeline);
 
     // ---- 4. Realtime 增量追加（兼容乐观 UI）：

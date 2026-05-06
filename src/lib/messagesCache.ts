@@ -10,20 +10,43 @@ import type { Message } from './matchApi';
  * 策略：
  *   1) openChat 一上来先把缓存里的消息直接渲染（如果之前进过这个聊天），
  *      用户瞬间看到完整消息列表；
- *   2) 后台 fire-and-forget 调一次 loadMessages 拉最新，回来后再 setMessages 一次，
- *      新消息平滑追加上去；
- *   3) Realtime INSERT 来了走 appendMessage 增量追加，不再整页重拉。
+ *   2) 后台 fire-and-forget 调一次 loadMessages 拉最新，回来后再 setMessages 一次；
+ *      如果缓存是 30 秒内预取的，跳过这次后台 reload，省一个 RTT。
+ *   3) Realtime INSERT 来了走增量 append，不再整页重拉。
  */
 
-const cache = new Map<string, Message[]>();
+type CacheEntry = {
+  messages: Message[];
+  cachedAt: number; // Date.now()
+};
+
+const FRESH_TTL_MS = 30 * 1000; // 30 秒内认为足够新鲜，跳过后台 reload
+
+const cache = new Map<string, CacheEntry>();
 
 export function getMessagesCache(matchId: string): Message[] | null {
-  const list = cache.get(matchId);
-  return list && list.length > 0 ? list : null;
+  const entry = cache.get(matchId);
+  return entry && entry.messages.length > 0 ? entry.messages : null;
+}
+
+/**
+ * 返回缓存 + 新鲜度标记。
+ *   fresh = true  → 30s 内刚预取的，openChat 不用再后台 reload 浪费一个 RTT。
+ *   fresh = false → 缓存存在但超过 30s，openChat 应后台静默刷一次。
+ */
+export function getMessagesCacheEntry(
+  matchId: string,
+): { messages: Message[]; fresh: boolean } | null {
+  const entry = cache.get(matchId);
+  if (!entry || entry.messages.length === 0) return null;
+  return {
+    messages: entry.messages,
+    fresh: Date.now() - entry.cachedAt < FRESH_TTL_MS,
+  };
 }
 
 export function setMessagesCache(matchId: string, messages: Message[]) {
-  cache.set(matchId, messages);
+  cache.set(matchId, { messages, cachedAt: Date.now() });
 }
 
 /**
@@ -31,9 +54,10 @@ export function setMessagesCache(matchId: string, messages: Message[]) {
  * Realtime 推消息时调用，避免再发一轮 select。
  */
 export function appendMessageCache(matchId: string, msg: Message) {
-  const list = cache.get(matchId) || [];
+  const entry = cache.get(matchId);
+  const list = entry?.messages ?? [];
   if (list.some((m) => m.id === msg.id)) return;
-  cache.set(matchId, [...list, msg]);
+  cache.set(matchId, { messages: [...list, msg], cachedAt: Date.now() });
 }
 
 /** 退登或切账号时清空。 */
