@@ -1,6 +1,6 @@
 import { supabase } from './supabase';
 import { loadTodayPlan, type SavedPlan } from './plansApi';
-import { loadTodayCheckins, loadCheckinsCountSince } from './checkinApi';
+import { loadTodayCheckins, loadCheckinsCountSince, type Checkin } from './checkinApi';
 import { loadTotalUnread } from './matchApi';
 
 /**
@@ -22,8 +22,12 @@ import { loadTotalUnread } from './matchApi';
  */
 
 export type HubCacheData = {
+  /** 本条缓存对应的日历日（与 loadTodayCheckins 的切片一致）；跨日必须失效 */
+  cacheDay: string;
   todayPlan: SavedPlan | null;
   todayCheckedCount: number;
+  /** 当日完整打卡列表（prewarmHub 已拉过一次，顺带供今日路线页秒开） */
+  todayCheckins: Checkin[];
   monthlyVisits: number;
   totalUnread: number;
   loadedAt: number;
@@ -46,6 +50,34 @@ export function getHubCache(userId: string): HubCacheData | null {
 export function getStaleHubCache(userId: string): HubCacheData | null {
   if (!cache || cacheUserId !== userId) return null;
   return cache;
+}
+
+/**
+ * 今日路线页专用：只有当 hub 缓存同一天且含完整 checkins 时返回数组（可为空）。
+ * App 首页 prewarm 已拉过的数据，点击进入「今日出游计划」时可 0 RTT 出地图与打卡列表。
+ */
+export function getStaleTodayCheckinsForCalendarDay(
+  userId: string,
+  calendarDay: string,
+): Checkin[] | null {
+  const stale = getStaleHubCache(userId);
+  if (!stale || stale.cacheDay !== calendarDay) return null;
+  return stale.todayCheckins;
+}
+
+/** 仅在 TodayRouteScreen 同步打卡后回填内存缓存，避免 Hub 卡片数字与详情页分叉 */
+export function upsertStaleHubTodayCheckins(
+  userId: string,
+  day: string,
+  checkins: Checkin[],
+) {
+  if (!cache || cacheUserId !== userId || cache.cacheDay !== day) return;
+  cache = {
+    ...cache,
+    todayCheckins: checkins,
+    todayCheckedCount: checkins.length,
+    loadedAt: Date.now(),
+  };
 }
 
 /**
@@ -73,9 +105,12 @@ export async function prewarmHub(
         loadCheckinsCountSince(supabase, userId, monthStart.toISOString()),
         loadTotalUnread(supabase, userId),
       ]);
+      const checkinsArr = checkinsRes.checkins;
       const fresh: HubCacheData = {
+        cacheDay: today,
         todayPlan: planRes.plan,
-        todayCheckedCount: checkinsRes.checkins.length,
+        todayCheckedCount: checkinsArr.length,
+        todayCheckins: checkinsArr,
         monthlyVisits: visits,
         totalUnread: unread,
         loadedAt: Date.now(),
