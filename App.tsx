@@ -24,6 +24,7 @@ import { TodayCompletedScreen } from './src/screens/TodayCompletedScreen';
 import { prewarmHub, clearHubCache } from './src/lib/hubCache';
 import { prewarmMatches, clearMatchesCache } from './src/lib/matchesCache';
 import { clearMessagesCache } from './src/lib/messagesCache';
+import { setupKeepAlive, teardownKeepAlive } from './src/lib/keepAlive';
 import { DebugLogModal } from './src/components/DebugLogModal';
 import { AmapGeolocationWebView } from './src/components/AmapGeolocationWebView';
 import { supabase } from './src/lib/supabase';
@@ -167,6 +168,9 @@ function AppInner() {
     if (!authUserId) return;
     prewarmHub(authUserId).catch(() => {});
     prewarmMatches(authUserId).catch(() => {});
+    // 同时让两个 Edge Function 保持温热，避免下次用户用 AI / 搜地点踩到冷启动
+    setupKeepAlive();
+    return () => { teardownKeepAlive(); };
   }, [authUserId]);
 
   /** 登录后屏幕导航 */

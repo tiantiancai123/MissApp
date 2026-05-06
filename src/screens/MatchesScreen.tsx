@@ -13,7 +13,7 @@ import {
   type Match, type Message,
 } from '../lib/matchApi';
 import { getStaleMatchesCache, prewarmMatches } from '../lib/matchesCache';
-import { getMessagesCache, setMessagesCache, appendMessageCache } from '../lib/messagesCache';
+import { getMessagesCache, setMessagesCache } from '../lib/messagesCache';
 import type { Profile } from '../lib/profileApi';
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
 import { UserProfileScreen } from './UserProfileScreen';
@@ -157,7 +157,9 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     });
     loadMatchTimeline(supabase, match).then(setTimeline);
 
-    // ---- 4. Realtime 增量追加：只查这条新消息所需的 profile，不再整页重拉
+    // ---- 4. Realtime 增量追加（兼容乐观 UI）：
+    //         - 自己刚发的消息：找到对应的 local- 占位用真实记录原地替换
+    //         - 对方发来的消息：直接 append + mark read
     const ch = supabase
       .channel(`match-${match.id}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `match_id=eq.${match.id}` },
@@ -165,11 +167,31 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
           const newRow = payload.new as { id: string };
           const msg = await loadOneMessageWithSender(supabase, newRow.id);
           if (!msg) return;
-          setMessages((prev) => prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]);
-          appendMessageCache(match.id, msg);
-          // 收到对方消息时把已读时间往后推；fire-and-forget 不阻塞 UI
-          markMatchRead(supabase, match.id, userId).catch(() => {});
-          setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === msg.id)) return prev;
+            let next: Message[];
+            if (msg.sender_id === userId) {
+              // 自己的消息：找最早的同 body 占位替换；找不到说明是别端发的，append
+              const idx = prev.findIndex((m) =>
+                m.id.startsWith('local-') && m.sender_id === userId && m.body === msg.body
+              );
+              if (idx >= 0) {
+                next = prev.slice();
+                next[idx] = msg;
+              } else {
+                next = [...prev, msg];
+              }
+            } else {
+              next = [...prev, msg];
+            }
+            setMessagesCache(match.id, next);
+            return next;
+          });
+          if (msg.sender_id !== userId) {
+            // 只在收到对方消息时刷新已读时间；fire-and-forget 不阻塞 UI
+            markMatchRead(supabase, match.id, userId).catch(() => {});
+            setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
+          }
         },
       )
       .subscribe();
@@ -216,18 +238,52 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
 
   async function onSend() {
     if (!activeMatch || !input.trim()) return;
-    setSending(true);
-    const body = input;
-    setInput('');
-    await sendMessage(supabase, activeMatch.id, userId, body);
-    setSending(false);
-    // Realtime INSERT 会自动 append 自己这条；这里再拉一次纯粹兜底丢包，
-    // 顺手把结果写回缓存，保证下次进 chat 直接秒显最新。
     const matchId = activeMatch.id;
-    const { messages: updated } = await loadMessages(supabase, matchId);
-    setMessages(updated);
-    setMessagesCache(matchId, updated);
-    setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
+    const body = input.trim();
+
+    // ---- 1. 乐观更新：本地立刻 push 一条带 local- 前缀的占位消息，
+    //         用户按发送的瞬间就看见自己气泡出现，无网络等待。
+    const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optimistic: Message = {
+      id: localId,
+      match_id: matchId,
+      sender_id: userId,
+      sender_name: '我',
+      sender_avatar: null,
+      body,
+      created_at: new Date().toISOString(),
+    };
+    setMessages((prev) => {
+      const next = [...prev, optimistic];
+      setMessagesCache(matchId, next);
+      return next;
+    });
+    setInput('');
+    setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 50);
+
+    // ---- 2. 后台真发；失败回滚占位、把内容还给输入框
+    setSending(true);
+    const { error } = await sendMessage(supabase, matchId, userId, body);
+    setSending(false);
+
+    if (error) {
+      setMessages((prev) => {
+        const next = prev.filter((m) => m.id !== localId);
+        setMessagesCache(matchId, next);
+        return next;
+      });
+      setInput(body);
+      Alert.alert('发送失败', error.message || '请稍后重试');
+      return;
+    }
+
+    // ---- 3. 成功：Realtime 会推回带真实 uuid 的同一条消息，
+    //         那边的 INSERT handler 会找到 local- 占位替换掉它。
+    //         这里再后台 reload 一遍做最终一致性兜底（Realtime 偶尔丢包不致命）。
+    loadMessages(supabase, matchId).then(({ messages: updated }) => {
+      setMessages(updated);
+      setMessagesCache(matchId, updated);
+    });
   }
 
   // ===== 「📅 今日同行」邀请相关 =====

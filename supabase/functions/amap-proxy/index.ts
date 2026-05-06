@@ -277,11 +277,6 @@ Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
   if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405);
 
-  const apiKey = Deno.env.get('AMAP_WEB_KEY');
-  if (!apiKey) {
-    return jsonResponse({ error: 'AMap 服务未配置（管理员未设置 AMAP_WEB_KEY）' }, 503);
-  }
-
   let body: { action?: string; [k: string]: unknown };
   try {
     body = await req.json();
@@ -290,6 +285,16 @@ Deno.serve(async (req: Request) => {
   }
 
   const action = String(body.action || '');
+
+  // 保活路径：客户端会每隔几分钟发 { action: 'ping' } 把 isolate 唤醒。
+  // 故意放在 AMAP_WEB_KEY 校验之前，这样即使 key 没设/被 revoke 也不影响保活。
+  if (action === 'ping') return jsonResponse({ ok: true, pong: true });
+
+  const apiKey = Deno.env.get('AMAP_WEB_KEY');
+  if (!apiKey) {
+    return jsonResponse({ error: 'AMap 服务未配置（管理员未设置 AMAP_WEB_KEY）' }, 503);
+  }
+
   try {
     switch (action) {
       case 'search-places': {

@@ -62,12 +62,18 @@ Deno.serve(async (req: Request) => {
 
   // 1. 解析入参
   let input = '';
+  let isPing = false;
   try {
     const body = await req.json();
     input = String(body?.input ?? '').trim();
+    isPing = body?.ping === true;
   } catch {
     // 允许 body 为空，按"无输入"处理
   }
+
+  // 1.5 保活路径：客户端会每隔几分钟发 { ping: true } 把 isolate 唤醒，
+  // 这条直接在解析完 body 之后短路返回，不会去碰 DeepSeek API 的配额。
+  if (isPing) return jsonResponse({ ok: true, pong: true });
 
   // 2. 读环境变量
   const apiKey = Deno.env.get('DEEPSEEK_API_KEY');
