@@ -254,11 +254,39 @@ export async function loadMatchTimeline(
   }));
 }
 
-/** 加载某个匹配的消息（带头像和昵称） */
+/**
+ * 加载某个匹配的消息（带头像和昵称）。
+ *
+ * v2 路径：调用服务端 RPC `rpc_load_messages`，一次 SQL JOIN 拿完
+ *   messages + sender_name + sender_avatar，国内端到端只需 ~170ms。
+ *
+ * v1 路径（fallback）：先 select messages，再 select profiles，两次 RTT。
+ *   只在 RPC 不存在（migration 还没 push）或调用失败时使用。
+ */
 export async function loadMessages(
   supabase: SupabaseClient,
   matchId: string,
 ): Promise<{ messages: Message[]; error: Error | null }> {
+  const { data: rpcRows, error: rpcErr } = await supabase
+    .rpc('rpc_load_messages', { p_match_id: matchId });
+
+  // RPC 可用（包括返回空数组）→ 直接用 RPC 结果
+  if (!rpcErr && Array.isArray(rpcRows)) {
+    return {
+      messages: rpcRows.map((r) => ({
+        id: r.id,
+        match_id: r.match_id,
+        sender_id: r.sender_id,
+        sender_name: r.sender_name || '用户',
+        sender_avatar: r.sender_avatar || null,
+        body: r.body,
+        created_at: r.created_at,
+      })) as Message[],
+      error: null,
+    };
+  }
+
+  // ----- 兼容老服务端：RPC 不存在时退回客户端 join
   const { data, error } = await supabase
     .from('messages')
     .select('*')
@@ -277,6 +305,31 @@ export async function loadMessages(
     })),
     error: null,
   };
+}
+
+/**
+ * 拉取单条新消息（带发送者信息）。
+ *
+ * 用途：Realtime INSERT 推过来时，过去要整页重拉 messages + profiles，
+ *       现在只查这条新消息所需的 profile（同时 messages 那张表 PK 查询已是
+ *       全表最快），两次很轻的查询，体感上"新消息出现"几乎瞬时。
+ */
+export async function loadOneMessageWithSender(
+  supabase: SupabaseClient,
+  msgId: string,
+): Promise<Message | null> {
+  const { data: row, error } = await supabase
+    .from('messages')
+    .select('*')
+    .eq('id', msgId)
+    .maybeSingle();
+  if (error || !row) return null;
+  const profileMap = await loadProfiles(supabase, [row.sender_id]);
+  return {
+    ...row,
+    sender_name: profileMap[row.sender_id]?.user_name || '用户',
+    sender_avatar: profileMap[row.sender_id]?.avatar_url || null,
+  } as Message;
 }
 
 /** 删除一个匹配（会把 messages / match_reads 也级联删除） */

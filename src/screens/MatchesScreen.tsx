@@ -6,13 +6,14 @@ import {
 import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import {
-  loadMessages, sendMessage, markMatchRead, loadMatchTimeline,
+  loadMessages, loadOneMessageWithSender, sendMessage, markMatchRead, loadMatchTimeline,
   deleteMatch, sendCompanionInvite, parseCompanionInvite,
   searchProfilesByName, getOrCreateMatchWith,
   acceptFriendRequest, declineFriendRequest,
   type Match, type Message,
 } from '../lib/matchApi';
 import { getStaleMatchesCache, prewarmMatches } from '../lib/matchesCache';
+import { getMessagesCache, setMessagesCache, appendMessageCache } from '../lib/messagesCache';
 import type { Profile } from '../lib/profileApi';
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
 import { UserProfileScreen } from './UserProfileScreen';
@@ -133,27 +134,41 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
       return;
     }
     setActiveMatch(match);
-    setMsgLoading(true);
-    const { messages: list } = await loadMessages(supabase, match.id);
-    setMessages(list);
-    setMsgLoading(false);
 
-    // 标记已读
-    await markMatchRead(supabase, match.id, userId);
+    // ---- 1. 先吃内存缓存：之前进过这个聊天就直接出消息列表 → 体感"秒开"
+    const cached = getMessagesCache(match.id);
+    if (cached) {
+      setMessages(cached);
+      setMsgLoading(false);
+    } else {
+      setMessages([]);
+      setMsgLoading(true);
+    }
+
+    // ---- 2. 标记已读：本地 unread 立刻清零（乐观更新），网络写入 fire-and-forget
     setMatches((prev) => prev.map((m) => m.id === match.id ? { ...m, unread: 0 } : m));
+    markMatchRead(supabase, match.id, userId).catch(() => {});
 
-    // 加载 timeline
+    // ---- 3. 后台拉最新消息（即使有缓存也再拉一次同步）+ timeline，互不阻塞
+    loadMessages(supabase, match.id).then(({ messages: list }) => {
+      setMessages(list);
+      setMessagesCache(match.id, list);
+      setMsgLoading(false);
+    });
     loadMatchTimeline(supabase, match).then(setTimeline);
 
-    // Realtime 订阅
+    // ---- 4. Realtime 增量追加：只查这条新消息所需的 profile，不再整页重拉
     const ch = supabase
       .channel(`match-${match.id}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `match_id=eq.${match.id}` },
-        async () => {
-          const { messages: updated } = await loadMessages(supabase, match.id);
-          setMessages(updated);
-          // 如果是别人发的，标记已读
-          await markMatchRead(supabase, match.id, userId);
+        async (payload) => {
+          const newRow = payload.new as { id: string };
+          const msg = await loadOneMessageWithSender(supabase, newRow.id);
+          if (!msg) return;
+          setMessages((prev) => prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]);
+          appendMessageCache(match.id, msg);
+          // 收到对方消息时把已读时间往后推；fire-and-forget 不阻塞 UI
+          markMatchRead(supabase, match.id, userId).catch(() => {});
           setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
         },
       )
@@ -206,9 +221,12 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     setInput('');
     await sendMessage(supabase, activeMatch.id, userId, body);
     setSending(false);
-    // 乐观更新：本地先加一条
-    const { messages: updated } = await loadMessages(supabase, activeMatch.id);
+    // Realtime INSERT 会自动 append 自己这条；这里再拉一次纯粹兜底丢包，
+    // 顺手把结果写回缓存，保证下次进 chat 直接秒显最新。
+    const matchId = activeMatch.id;
+    const { messages: updated } = await loadMessages(supabase, matchId);
     setMessages(updated);
+    setMessagesCache(matchId, updated);
     setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
   }
 
@@ -250,8 +268,10 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
       });
       if (error) { Alert.alert('发送失败', error.message); return; }
       setInviteOpen(false);
-      const { messages: updated } = await loadMessages(supabase, activeMatch.id);
+      const matchId = activeMatch.id;
+      const { messages: updated } = await loadMessages(supabase, matchId);
       setMessages(updated);
+      setMessagesCache(matchId, updated);
       setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
     } finally {
       setInviteSending(false);
@@ -351,9 +371,11 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   async function acceptInvite(invite: ReturnType<typeof parseCompanionInvite>) {
     if (!activeMatch || !invite) return;
     const reply = `🌷 我也想去「${invite.placeName}」！${invite.time ? `${invite.time} 见～` : ''}`.trim();
-    await sendMessage(supabase, activeMatch.id, userId, reply);
-    const { messages: updated } = await loadMessages(supabase, activeMatch.id);
+    const matchId = activeMatch.id;
+    await sendMessage(supabase, matchId, userId, reply);
+    const { messages: updated } = await loadMessages(supabase, matchId);
     setMessages(updated);
+    setMessagesCache(matchId, updated);
   }
 
   // 看对方主页

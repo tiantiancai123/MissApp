@@ -23,6 +23,7 @@ import { DayPlanScreen } from './src/screens/DayPlanScreen';
 import { TodayCompletedScreen } from './src/screens/TodayCompletedScreen';
 import { prewarmHub, clearHubCache } from './src/lib/hubCache';
 import { prewarmMatches, clearMatchesCache } from './src/lib/matchesCache';
+import { clearMessagesCache } from './src/lib/messagesCache';
 import { DebugLogModal } from './src/components/DebugLogModal';
 import { AmapGeolocationWebView } from './src/components/AmapGeolocationWebView';
 import { supabase } from './src/lib/supabase';
@@ -355,6 +356,7 @@ function AppInner() {
         setAuthedScreen('hub');
         clearHubCache();
         clearMatchesCache();
+        clearMessagesCache();
       }
     } finally {
       setLoading(false);
