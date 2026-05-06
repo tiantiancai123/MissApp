@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Image } from 'expo-image';
+import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import { loadProfile, type Profile } from '../lib/profileApi';
 import { loadEnrichedPosts, type EnrichedPost } from '../lib/footprintsApi';

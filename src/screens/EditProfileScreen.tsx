@@ -3,7 +3,7 @@ import {
   ActivityIndicator, Alert, Platform, Pressable,
   ScrollView, StyleSheet, Switch, Text, TextInput, View,
 } from 'react-native';
-import { Image } from 'expo-image';
+import { Image } from '../components/CachedImage';
 import * as ImagePicker from 'expo-image-picker';
 import { supabase } from '../lib/supabase';
 import { loadProfile, updateProfile, uploadAvatar, type Profile } from '../lib/profileApi';

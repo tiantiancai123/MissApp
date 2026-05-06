@@ -3,15 +3,16 @@ import {
   ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Modal, Platform,
   Pressable, ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
-import { Image } from 'expo-image';
+import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import {
-  loadMyMatches, loadMessages, sendMessage, markMatchRead, loadMatchTimeline,
+  loadMessages, sendMessage, markMatchRead, loadMatchTimeline,
   deleteMatch, sendCompanionInvite, parseCompanionInvite,
   searchProfilesByName, getOrCreateMatchWith,
   acceptFriendRequest, declineFriendRequest,
   type Match, type Message,
 } from '../lib/matchApi';
+import { getStaleMatchesCache, prewarmMatches } from '../lib/matchesCache';
 import type { Profile } from '../lib/profileApi';
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
 import { UserProfileScreen } from './UserProfileScreen';
@@ -38,8 +39,13 @@ type Props = {
 type TimelineRow = { place_name: string; lat: number; lng: number; my_at: string; their_at: string };
 
 export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, mode = 'full' }: Props) {
-  const [matches, setMatches] = useState<Match[]>([]);
-  const [loading, setLoading] = useState(true);
+  // 优先使用 App.tsx 在认证后预热的内存缓存：
+  //   - 缓存命中（用户从 Hub 进来的常见路径）→ 直接渲染真实列表，
+  //     loading=false，跳过骨架屏，体感"秒开"。
+  //   - 缓存未命中（冷启动直接拉起这屏的极少情况）→ 走原来的 loading 流程。
+  const cachedAtMount = getStaleMatchesCache(userId);
+  const [matches, setMatches] = useState<Match[]>(cachedAtMount?.matches ?? []);
+  const [loading, setLoading] = useState(!cachedAtMount);
   /**
    * 主 Tab：
    *   - 'romance'  心动匹配（仅自动匹配产生的，分 received/initiated 子 tab）
@@ -89,7 +95,10 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   const today = new Date().toISOString().slice(0, 10);
 
   const loadMatches = useCallback(async () => {
-    const { matches: list } = await loadMyMatches(supabase, userId);
+    // 走 prewarmMatches({ force: true })：内部仍是 loadMyMatches，但顺手把
+    // 最新结果写回 matchesCache，下次切屏回来又能秒显。
+    const fresh = await prewarmMatches(userId, { force: true });
+    const list = fresh?.matches ?? [];
     setMatches(list);
     return list;
   }, [userId]);

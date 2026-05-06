@@ -7,7 +7,7 @@ import {
   Text,
   View,
 } from 'react-native';
-import { Image } from 'expo-image';
+import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import { loadMyPlans, type SavedPlan } from '../lib/plansApi';
 import { loadTodayCheckins, type Checkin } from '../lib/checkinApi';

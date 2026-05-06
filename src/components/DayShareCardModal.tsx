@@ -9,7 +9,7 @@ import {
   Text,
   View,
 } from 'react-native';
-import { Image } from 'expo-image';
+import { Image } from './CachedImage';
 import type { Checkin } from '../lib/checkinApi';
 import { distanceMeters } from '../lib/checkinApi';
 import type { Profile } from '../lib/profileApi';

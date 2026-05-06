@@ -22,6 +22,7 @@ import { HubScreen } from './src/screens/HubScreen';
 import { DayPlanScreen } from './src/screens/DayPlanScreen';
 import { TodayCompletedScreen } from './src/screens/TodayCompletedScreen';
 import { prewarmHub, clearHubCache } from './src/lib/hubCache';
+import { prewarmMatches, clearMatchesCache } from './src/lib/matchesCache';
 import { DebugLogModal } from './src/components/DebugLogModal';
 import { AmapGeolocationWebView } from './src/components/AmapGeolocationWebView';
 import { supabase } from './src/lib/supabase';
@@ -157,11 +158,14 @@ function AppInner() {
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const isAuthed = useMemo(() => Boolean(authUserId), [authUserId]);
 
-  // 一旦认证成功，立刻在后台预热"今日总览"需要的 4 个查询。
-  // 这样即使用户从登录界面切到 Hub 只用了 200ms，请求也可能已经先回来一部分了，
-  // HubScreen 走 hubCache 直接秒显，避免再看到一次粉色骨架卡片。
+  // 一旦认证成功，立刻在后台并行预热两个高频屏幕的数据：
+  //   - Hub 主页（4 个查询 → 进 hub 秒显）
+  //   - 我的伯乐列表（matches + profiles + reads + messages → 进 MatchesScreen 秒显）
+  // 用户从登录界面切到任意主屏的两三百毫秒里，请求已经先跑起来了。
   useEffect(() => {
-    if (authUserId) prewarmHub(authUserId).catch(() => {});
+    if (!authUserId) return;
+    prewarmHub(authUserId).catch(() => {});
+    prewarmMatches(authUserId).catch(() => {});
   }, [authUserId]);
 
   /** 登录后屏幕导航 */
@@ -350,6 +354,7 @@ function AppInner() {
         setSettingsOpen(false);
         setAuthedScreen('hub');
         clearHubCache();
+        clearMatchesCache();
       }
     } finally {
       setLoading(false);

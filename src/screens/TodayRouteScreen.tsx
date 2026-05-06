@@ -11,7 +11,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { Image } from 'expo-image';
+import { Image } from '../components/CachedImage';
 import WebView from 'react-native-webview';
 import * as ImagePicker from 'expo-image-picker';
 import { supabase } from '../lib/supabase';

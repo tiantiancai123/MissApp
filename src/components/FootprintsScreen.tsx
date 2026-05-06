@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
-  Image,
   Modal,
   Platform,
   Pressable,
@@ -15,6 +14,7 @@ import {
   View,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
+import { Image } from './CachedImage';
 import { supabase } from '../lib/supabase';
 import {
   addComment,
@@ -238,7 +238,7 @@ export function FootprintsScreen({ userId, onBack }: Props) {
         {item.imageUrls.length > 0 ? (
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.imgRow}>
             {item.imageUrls.map((uri) => (
-              <Image key={uri} source={{ uri }} style={styles.postImg} resizeMode="cover" />
+              <Image key={uri} source={{ uri }} style={styles.postImg} contentFit="cover" />
             ))}
           </ScrollView>
         ) : null}
