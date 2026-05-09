@@ -1,18 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
 import { type SavedPlan } from '../lib/plansApi';
 import { getHubCache, getStaleHubCache, prewarmHub } from '../lib/hubCache';
-
-const C = {
-  bg: '#FFF1F5',
-  card: '#FFFFFF',
-  primary: '#DB2777',
-  text: '#1C1917',
-  muted: '#8B6B78',
-  border: '#FBCFE8',
-  inputBg: '#FFF5F9',
-  success: '#059669',
-};
+import { C } from '../lib/theme';
 
 const ENCOURAGEMENTS = [
   '今天出去走走吧，待着的时间都浪费了。',
@@ -42,7 +32,7 @@ type Props = {
   /** 进入"今日完成"总结页（所有计划地点都已打卡） */
   onOpenTodayDone: () => void;
   /** 进入今日计划的"详情模式"（计划存在但还没添加地点） */
-  onOpenPlanDetail: (planId: string) => void;
+  onOpenPlanDetail: (planId: string, plan?: SavedPlan) => void;
 };
 
 /**
@@ -135,15 +125,14 @@ export function HubScreen(props: Props) {
     // 等 loadTodayPlan 回来才变成"今日出游计划"。这里渲染会"呼吸"的骨架卡片
     // 比静态色块更明显地告诉用户"在加载"。
     if (!planLoaded) {
+      // 极少数路径会走到（冷启动 + 没有持久化缓存）。文案改成更柔和的引导，
+      // 用户即便短暂看到也像"动效卡片"而不是"在转圈等数据"。
       return (
         <Animated.View style={[styles.overviewCardPrimary, styles.overviewCardSkeleton, { opacity: shimmerOpacity }]}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <ActivityIndicator color="#fff" size="small" />
-            <Text style={styles.skeletonLoadingText}>正在加载今日总览…</Text>
-          </View>
+          <Text style={styles.overviewCardTitlePrimary}>📍 今日总览</Text>
           <View style={styles.skeletonLineWide} />
           <View style={styles.progressBarOuter}>
-            <View style={[styles.progressBarInner, { width: '0%' }]} />
+            <View style={[styles.progressBarInner, { width: '15%' }]} />
           </View>
           <View style={styles.skeletonLineNarrow} />
         </Animated.View>
@@ -171,7 +160,7 @@ export function HubScreen(props: Props) {
     if (todayPlan && total === 0) {
       return (
         <Pressable
-          onPress={() => onOpenPlanDetail(todayPlan.id)}
+          onPress={() => onOpenPlanDetail(todayPlan.id, todayPlan)}
           style={({ pressed }) => [styles.overviewCardPrimary, pressed && styles.pressed]}
         >
           <Text style={styles.overviewCardTitlePrimary}>📍 {todayPlan.title}</Text>

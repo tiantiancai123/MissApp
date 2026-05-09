@@ -12,18 +12,9 @@ import { supabase } from '../lib/supabase';
 import { loadMyPlans, type SavedPlan } from '../lib/plansApi';
 import { loadTodayCheckins, type Checkin } from '../lib/checkinApi';
 import { loadMyMatches, type Match } from '../lib/matchApi';
-
-const C = {
-  bg: '#FFF1F5',
-  card: '#fff',
-  primary: '#DB2777',
-  text: '#1C1917',
-  muted: '#8B6B78',
-  border: '#FBCFE8',
-  inputBg: '#FFF5F9',
-  success: '#22C55E',
-  successBg: '#F0FDF4',
-};
+import { getStaleHubCache } from '../lib/hubCache';
+import { getStaleMatchesCache } from '../lib/matchesCache';
+import { C } from '../lib/theme';
 
 type Props = {
   userId: string;
@@ -48,12 +39,27 @@ type Props = {
  *   - 今天因为相同足迹匹配到的人 → 点击直接进聊天
  */
 export function TodayCompletedScreen({ userId, onBack, onOpenMatchChat, onOpenPlanRoute }: Props) {
-  const [loading, setLoading] = useState(true);
-  const [todayPlans, setTodayPlans] = useState<SavedPlan[]>([]);
-  const [todayCheckins, setTodayCheckins] = useState<Checkin[]>([]);
-  const [todayMatches, setTodayMatches] = useState<Match[]>([]);
-
   const today = new Date().toISOString().slice(0, 10);
+
+  /**
+   * Mount 时立即尝试从 hubCache + matchesCache 拿现成数据：
+   *   - hub 当日 checkins + todayPlan（如果有的话）
+   *   - matches 列表里挑 match_date===today 的
+   * 三块都能命中时直接 0 RTT 渲染；命不中的部分等下面 useEffect 拉到再补。
+   */
+  const hubStale = getStaleHubCache(userId);
+  const matchesStale = getStaleMatchesCache(userId);
+  const initialCheckins = hubStale && hubStale.cacheDay === today ? hubStale.todayCheckins : [];
+  // hub 缓存里只保留"今日的第一份"plan；TodayCompletedScreen 要列出当天所有计划，
+  // 单条 plan 还不够；先把已知那条放进来，剩余的等 loadMyPlans 回来补
+  const initialPlans: SavedPlan[] = hubStale?.todayPlan && hubStale.cacheDay === today ? [hubStale.todayPlan] : [];
+  const initialMatches = matchesStale ? matchesStale.matches.filter((m) => m.match_date === today) : [];
+  const hadAnyCache = !!hubStale || !!matchesStale;
+
+  const [todayPlans, setTodayPlans] = useState<SavedPlan[]>(initialPlans);
+  const [todayCheckins, setTodayCheckins] = useState<Checkin[]>(initialCheckins);
+  const [todayMatches, setTodayMatches] = useState<Match[]>(initialMatches);
+  const [refreshing, setRefreshing] = useState(!hadAnyCache);
 
   useEffect(() => {
     let mounted = true;
@@ -67,18 +73,10 @@ export function TodayCompletedScreen({ userId, onBack, onOpenMatchChat, onOpenPl
       setTodayPlans(plans.filter((p) => p.plan_date === today));
       setTodayCheckins(checkins);
       setTodayMatches(matches.filter((m) => m.match_date === today));
-      setLoading(false);
+      setRefreshing(false);
     })();
     return () => { mounted = false; };
   }, [userId, today]);
-
-  if (loading) {
-    return (
-      <View style={[styles.root, styles.center]}>
-        <ActivityIndicator color={C.primary} />
-      </View>
-    );
-  }
 
   return (
     <View style={styles.root}>
@@ -94,6 +92,12 @@ export function TodayCompletedScreen({ userId, onBack, onOpenMatchChat, onOpenPl
       </View>
 
       <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 24 }} showsVerticalScrollIndicator={false}>
+        {refreshing && (
+          <View style={styles.refreshHint}>
+            <ActivityIndicator color={C.primary} size="small" />
+            <Text style={styles.refreshHintText}>正在更新今日数据…</Text>
+          </View>
+        )}
         {/* === 1) 今日打卡地点 === */}
         <Text style={styles.sectionLabel}>📍 今日打卡地点 · {todayCheckins.length} 处</Text>
         {todayCheckins.length === 0 ? (
@@ -226,6 +230,9 @@ const styles = StyleSheet.create({
   matchAction: { fontSize: 13, color: C.primary, fontWeight: '700' },
   unreadDot: { minWidth: 18, height: 18, borderRadius: 9, backgroundColor: C.primary, paddingHorizontal: 5, alignItems: 'center', justifyContent: 'center' },
   unreadDotText: { color: '#fff', fontSize: 10, fontWeight: '800' },
+
+  refreshHint: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12, paddingVertical: 6, paddingHorizontal: 10, backgroundColor: C.inputBg, borderRadius: 10 },
+  refreshHintText: { fontSize: 12, color: C.muted },
 
   pressed: { opacity: 0.85 },
 });

@@ -5,8 +5,10 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  StyleProp,
   Text,
   TextInput,
+  TextStyle,
   View,
 } from 'react-native';
 import { supabase } from '../lib/supabase';
@@ -14,10 +16,10 @@ import { loadPlanById, addLocationToPlan, removeLocationFromPlan, type SavedPlan
 import { searchNearby, searchPlaces, type AmapPoi } from '../lib/amapApi';
 import { getCurrentPosition, onLocationChange } from '../lib/locationTask';
 import { loadTodayCheckins } from '../lib/checkinApi';
+import { getStaleTodayCheckinsForCalendarDay } from '../lib/hubCache';
 import { DebugLogModal } from '../components/DebugLogModal';
 import { logDebug } from '../lib/debugLog';
-
-const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', muted: '#8B6B78', border: '#FBCFE8', inputBg: '#FFF5F9' };
+import { C } from '../lib/theme';
 
 const POI_CATEGORIES = [
   { label: '咖啡厅', types: '050500', icon: '☕', keywords: ['咖啡', '咖啡厅'] },
@@ -39,7 +41,7 @@ function pickCategoriesFromSteps(steps: string[]): typeof POI_CATEGORIES {
 }
 
 /** 把步骤文本中的命中关键词包装成高亮段 */
-function renderStepWithHighlight(text: string, keywordSet: Set<string>, baseStyle: any, hlStyle: any) {
+function renderStepWithHighlight(text: string, keywordSet: Set<string>, baseStyle: StyleProp<TextStyle>, hlStyle: StyleProp<TextStyle>) {
   if (keywordSet.size === 0) return <Text style={baseStyle}>{text}</Text>;
   const keywords = [...keywordSet].sort((a, b) => b.length - a.length);
   const pattern = new RegExp(`(${keywords.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'g');
@@ -56,11 +58,13 @@ type Props = {
   userId: string;
   onBack: () => void;
   onStartTracking: (plan: SavedPlan) => void;
+  /** 从 Hub 传入的缓存 plan，有则立即渲染（0 RTT），后台静默刷新 */
+  initialPlan?: SavedPlan;
 };
 
-export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Props) {
-  const [plan, setPlan] = useState<SavedPlan | null>(null);
-  const [loading, setLoading] = useState(true);
+export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, initialPlan }: Props) {
+  const [plan, setPlan] = useState<SavedPlan | null>(initialPlan ?? null);
+  const [loading, setLoading] = useState(!initialPlan);
   const [nearbyPois, setNearbyPois] = useState<AmapPoi[]>([]);
   const [loadingNearby, setLoadingNearby] = useState(false);
   const [nearbyError, setNearbyError] = useState<string | null>(null);
@@ -85,12 +89,13 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
   const allChecked = !!plan && plan.locations.length > 0 && plan.locations.every((l) => checkedLocIds.has(l.id));
 
   async function reload() {
-    const { plan: p } = await loadPlanById(supabase, planId);
-    setPlan(p);
-    if (p) {
-      const { checkins } = await loadTodayCheckins(supabase, userId);
-      setCheckedLocIds(new Set(checkins.map((c) => c.plan_location_id).filter(Boolean) as string[]));
-    }
+    // 并行加载 plan + checkins，省 1 个 RTT
+    const [planRes, checkinRes] = await Promise.all([
+      loadPlanById(supabase, planId),
+      loadTodayCheckins(supabase, userId),
+    ]);
+    if (planRes.plan) setPlan(planRes.plan);
+    setCheckedLocIds(new Set(checkinRes.checkins.map((c) => c.plan_location_id).filter((id): id is string => id != null)));
   }
 
   /**
@@ -107,11 +112,22 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
   }
 
   useEffect(() => {
-    // 先把 plan 信息拉回来就立刻渲染，定位在后台并行跑
-    (async () => {
-      await reload();
-      setLoading(false);
-    })();
+    if (initialPlan) {
+      // 有缓存：立即渲染，后台静默刷新 + 加载 checkins
+      reload().catch(() => {});
+      // 顺便从 hubCache 拿今日 checkins 填充 checkedLocIds（0 RTT）
+      const today = new Date().toISOString().slice(0, 10);
+      const staleCheckins = getStaleTodayCheckinsForCalendarDay(userId, today);
+      if (staleCheckins) {
+        setCheckedLocIds(new Set(staleCheckins.map((c) => c.plan_location_id).filter((id): id is string => id != null)));
+      }
+    } else {
+      // 无缓存：走网络加载
+      (async () => {
+        await reload();
+        setLoading(false);
+      })();
+    }
     fetchPos();
 
     // 跨城检测：后台静默校验如果发现城市变了，自动刷新坐标 + 清除已加载的 POI
@@ -225,8 +241,30 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
     return km < 1 ? `${Math.round(km * 1000)}m` : `${km.toFixed(1)}km`;
   }
 
-  if (loading) return <View style={styles.center}><ActivityIndicator color={C.primary} /></View>;
-  if (!plan) return <View style={styles.center}><Text style={styles.muted}>计划不存在</Text></View>;
+  // 故意不再用 `if (loading) return <ActivityIndicator/>` 整页拦截 ——
+  // 那种全屏转圈是体感"卡"的主因。无 plan 时只渲染顶栏 + 一行小提示，
+  // 等首次 reload() 回来后真正内容自动填上。
+  if (!plan) {
+    return (
+      <View style={styles.root}>
+        <View style={styles.topBar}>
+          <Pressable onPress={onBack} style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}>
+            <Text style={styles.backText}>‹ 返回</Text>
+          </Pressable>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.title} numberOfLines={1}>路线计划</Text>
+          </View>
+        </View>
+        <View style={[styles.center, { paddingHorizontal: 24 }]}>
+          {loading ? (
+            <ActivityIndicator color={C.primary} />
+          ) : (
+            <Text style={styles.muted}>这条计划暂时找不到，可能已经被删除。</Text>
+          )}
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View style={styles.root}>
@@ -260,7 +298,7 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking }: Pr
         {/* 计划步骤 */}
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>📋 出游计划步骤</Text>
-          {(plan.steps as string[]).map((s, i) => (
+          {plan.steps.map((s, i) => (
             <View key={i} style={styles.stepRow}>
               <Text style={styles.stepNum}>{i + 1}</Text>
               {renderStepWithHighlight(s, highlightSet, styles.stepText, styles.stepHighlight)}

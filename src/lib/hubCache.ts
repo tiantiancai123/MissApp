@@ -1,3 +1,4 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from './supabase';
 import { loadTodayPlan, type SavedPlan } from './plansApi';
 import { loadTodayCheckins, loadCheckinsCountSince, type Checkin } from './checkinApi';
@@ -34,6 +35,9 @@ export type HubCacheData = {
 };
 
 const CACHE_TTL_MS = 30 * 1000; // 30 秒之内的缓存视为新鲜
+/** 持久化 key 前缀。落盘的目的是「即使杀进程，下次启动 Hub 也立刻能出真数据」 */
+const PERSIST_KEY_PREFIX = 'hubCache:v1:';
+const persistKey = (userId: string) => PERSIST_KEY_PREFIX + userId;
 
 let cache: HubCacheData | null = null;
 let cacheUserId: string | null = null;
@@ -50,6 +54,39 @@ export function getHubCache(userId: string): HubCacheData | null {
 export function getStaleHubCache(userId: string): HubCacheData | null {
   if (!cache || cacheUserId !== userId) return null;
   return cache;
+}
+
+/**
+ * 从 AsyncStorage 读出上次落盘的 Hub 数据，**同步**回填到内存中。
+ *
+ * 时机：App.tsx 在 setAuthUserId 拿到用户后，第一时间 await 一次本函数，
+ * 这样 HubScreen mount 调用 getStaleHubCache 就能立即拿到「上次的真实数据」，
+ * 不再先显示「正在加载今日总览…」骨架。
+ *
+ * 校验：
+ *   - 只有 cacheDay === today 才算可用，避免跨日把昨天的计划当今天展示
+ *   - schema mismatch 一律返回 null（后续 prewarm 会写入新数据覆盖）
+ */
+export async function hydrateHubCacheFromStorage(userId: string): Promise<HubCacheData | null> {
+  try {
+    const raw = await AsyncStorage.getItem(persistKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as HubCacheData;
+    const today = new Date().toISOString().slice(0, 10);
+    // 跨日的旧缓存不能用：今日打卡数、今日 checkins、todayPlan 都会失效
+    if (parsed.cacheDay !== today) return null;
+    cache = parsed;
+    cacheUserId = userId;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** 内部：把当前 cache 持久化到 AsyncStorage（fire-and-forget） */
+function persistCache() {
+  if (!cache || !cacheUserId) return;
+  AsyncStorage.setItem(persistKey(cacheUserId), JSON.stringify(cache)).catch(() => {});
 }
 
 /**
@@ -78,6 +115,7 @@ export function upsertStaleHubTodayCheckins(
     todayCheckedCount: checkins.length,
     loadedAt: Date.now(),
   };
+  persistCache();
 }
 
 /**
@@ -117,6 +155,7 @@ export async function prewarmHub(
       };
       cache = fresh;
       cacheUserId = userId;
+      persistCache();
       return fresh;
     } catch {
       return null;
@@ -127,8 +166,16 @@ export async function prewarmHub(
   return promise;
 }
 
-/** 退登/切账号时清掉 */
+/** 从缓存中按 planId 取 plan（供 PlanDetailScreen 快速渲染） */
+export function getStalePlanById(userId: string, planId: string): SavedPlan | null {
+  const stale = getStaleHubCache(userId);
+  if (!stale || !stale.todayPlan || stale.todayPlan.id !== planId) return null;
+  return stale.todayPlan;
+}
+
+/** 退登/切账号时清掉（同时擦除磁盘） */
 export function clearHubCache() {
+  if (cacheUserId) AsyncStorage.removeItem(persistKey(cacheUserId)).catch(() => {});
   cache = null;
   cacheUserId = null;
   inflight = null;
