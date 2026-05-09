@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  InteractionManager,
   Modal,
   Platform,
   Pressable,
@@ -26,17 +27,7 @@ import {
   type EnrichedPost,
 } from '../lib/footprintsApi';
 import type { ProfileHeroPrefetch } from '../lib/profileApi';
-
-const C = {
-  bg: '#FFF1F5',
-  card: '#FFFFFF',
-  primary: '#DB2777',
-  text: '#1C1917',
-  muted: '#8B6B78',
-  border: '#FBCFE8',
-  inputBg: '#FFF5F9',
-  danger: '#DC2626',
-};
+import { C } from '../lib/theme';
 
 type Props = {
   userId: string;
@@ -70,8 +61,8 @@ function formatTime(iso: string): string {
 export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
   const [tab, setTab] = useState<'feed' | 'mine'>('feed');
   const [posts, setPosts] = useState<EnrichedPost[]>([]);
-  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [firstLoading, setFirstLoading] = useState(true);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeBody, setComposeBody] = useState('');
   const [composeUris, setComposeUris] = useState<string[]>([]);
@@ -91,16 +82,19 @@ export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
 
   useEffect(() => {
     let alive = true;
-    (async () => {
-      setRefreshing(true);
-      await load();
-      if (alive) {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    })();
+    const task = InteractionManager.runAfterInteractions(() => {
+      (async () => {
+        setRefreshing(true);
+        await load();
+        if (alive) {
+          setFirstLoading(false);
+          setRefreshing(false);
+        }
+      })();
+    });
     return () => {
       alive = false;
+      task.cancel();
     };
   }, [load]);
 
@@ -353,22 +347,24 @@ export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
       </View>
       <Text style={styles.hint}>登录用户均可浏览与互动（方案 A：全站可见）</Text>
 
-      {loading ? (
-        <View style={styles.center}>
-          <ActivityIndicator size="large" color={C.primary} />
-        </View>
-      ) : (
-        <FlatList
-          data={posts}
-          keyExtractor={(p) => p.id}
-          renderItem={renderPost}
-          contentContainerStyle={styles.listContent}
-          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={C.primary} />}
-          ListEmptyComponent={
-            <Text style={styles.empty}>还没有动态，点右上角「发布」记录一条吧。</Text>
-          }
-        />
-      )}
+      <FlatList
+        data={posts}
+        keyExtractor={(p) => p.id}
+        renderItem={renderPost}
+        contentContainerStyle={styles.listContent}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={C.primary} />}
+        ListHeaderComponent={
+          firstLoading ? (
+            <View style={styles.loadingHint}>
+              <ActivityIndicator size="small" color={C.primary} />
+              <Text style={styles.loadingHintText}>正在刷新动态…</Text>
+            </View>
+          ) : null
+        }
+        ListEmptyComponent={
+          <Text style={styles.empty}>还没有动态，点右上角「发布」记录一条吧。</Text>
+        }
+      />
 
       <Modal visible={composeOpen} animationType="slide" transparent onRequestClose={() => setComposeOpen(false)}>
         <View style={styles.modalRoot}>
@@ -460,6 +456,8 @@ const styles = StyleSheet.create({
   hint: { fontSize: 12, color: C.muted, marginBottom: 10 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   listContent: { paddingBottom: 32 },
+  loadingHint: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 10 },
+  loadingHintText: { fontSize: 12, color: C.muted },
   empty: { textAlign: 'center', color: C.muted, marginTop: 40, paddingHorizontal: 20, lineHeight: 22 },
   postCard: {
     backgroundColor: C.card,

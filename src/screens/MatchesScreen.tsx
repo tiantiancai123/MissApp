@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Modal, Platform,
+  ActivityIndicator, Alert, FlatList, InteractionManager, KeyboardAvoidingView, Modal, Platform,
   Pressable, ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { Image } from '../components/CachedImage';
@@ -27,8 +27,7 @@ function matchProfileToHero(p: Profile | null | undefined): ProfileHeroPrefetch 
 }
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
 import { UserProfileScreen } from './UserProfileScreen';
-
-const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', muted: '#8B6B78', border: '#FBCFE8', inputBg: '#FFF5F9' };
+import { C } from '../lib/theme';
 
 type Props = {
   userId: string;
@@ -133,13 +132,17 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   }, [matches, onUnreadChange]);
 
   useEffect(() => {
-    loadMatches().then(async (list) => {
-      setLoading(false);
-      if (initialMatchId) {
-        const target = list.find((m) => m.id === initialMatchId);
-        if (target) await openChat(target);
-      }
+    // 把重查询延后到页面过渡结束后，减少“切到我的伯乐时卡顿一拍”。
+    const task = InteractionManager.runAfterInteractions(() => {
+      loadMatches().then(async (list) => {
+        setLoading(false);
+        if (initialMatchId) {
+          const target = list.find((m) => m.id === initialMatchId);
+          if (target) await openChat(target);
+        }
+      });
     });
+    return () => task.cancel();
   }, [loadMatches, initialMatchId]);
 
   async function openChat(match: Match) {
@@ -531,6 +534,11 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
             data={messages}
             keyExtractor={(m) => m.id}
             contentContainerStyle={styles.msgList}
+            removeClippedSubviews
+            initialNumToRender={18}
+            maxToRenderPerBatch={14}
+            windowSize={9}
+            updateCellsBatchingPeriod={16}
             onContentSizeChange={() => flatRef.current?.scrollToEnd()}
             ListEmptyComponent={
               <View style={styles.emptyChat}>
@@ -979,6 +987,10 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
             data={todayList}
             keyExtractor={(m) => m.id}
             contentContainerStyle={{ padding: 16, gap: 12 }}
+            removeClippedSubviews
+            initialNumToRender={10}
+            maxToRenderPerBatch={8}
+            windowSize={7}
             ListHeaderComponent={
               <Text style={styles.todayHeader}>共 {todayList.length} 位 · 今天和你去过同样的地方</Text>
             }
@@ -1064,6 +1076,10 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
               data={romanceList}
               keyExtractor={(m) => m.id}
               contentContainerStyle={{ padding: 16, gap: 12 }}
+              removeClippedSubviews
+              initialNumToRender={10}
+              maxToRenderPerBatch={8}
+              windowSize={7}
               renderItem={({ item }) => renderMatchRow(item)}
             />
           )}

@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  InteractionManager,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -79,6 +80,9 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
   const [searching, setSearching] = useState(false);
   const [manualAdding, setManualAdding] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
+  const nearbyReqIdRef = useRef(0);
+  const searchReqIdRef = useRef(0);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const matchedCategoryTypes = plan
     ? new Set(pickCategoriesFromSteps(plan.steps).map((c) => c.types))
@@ -112,23 +116,26 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
   }
 
   useEffect(() => {
-    if (initialPlan) {
-      // 有缓存：立即渲染，后台静默刷新 + 加载 checkins
-      reload().catch(() => {});
-      // 顺便从 hubCache 拿今日 checkins 填充 checkedLocIds（0 RTT）
-      const today = new Date().toISOString().slice(0, 10);
-      const staleCheckins = getStaleTodayCheckinsForCalendarDay(userId, today);
-      if (staleCheckins) {
-        setCheckedLocIds(new Set(staleCheckins.map((c) => c.plan_location_id).filter((id): id is string => id != null)));
+    // 把重请求延后到页面过渡结束后，减少“点进来卡一下”的主线程抢占。
+    const task = InteractionManager.runAfterInteractions(() => {
+      if (initialPlan) {
+        // 有缓存：立即渲染，后台静默刷新 + 加载 checkins
+        reload().catch(() => {});
+        // 顺便从 hubCache 拿今日 checkins 填充 checkedLocIds（0 RTT）
+        const today = new Date().toISOString().slice(0, 10);
+        const staleCheckins = getStaleTodayCheckinsForCalendarDay(userId, today);
+        if (staleCheckins) {
+          setCheckedLocIds(new Set(staleCheckins.map((c) => c.plan_location_id).filter((id): id is string => id != null)));
+        }
+      } else {
+        // 无缓存：走网络加载
+        (async () => {
+          await reload();
+          setLoading(false);
+        })();
       }
-    } else {
-      // 无缓存：走网络加载
-      (async () => {
-        await reload();
-        setLoading(false);
-      })();
-    }
-    fetchPos();
+      fetchPos();
+    });
 
     // 跨城检测：后台静默校验如果发现城市变了，自动刷新坐标 + 清除已加载的 POI
     // 上层 effect（监听 userPos）会自动重新加载附近 POI
@@ -138,7 +145,10 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
       setNearbyPois([]);
       setActiveCategory(null);
     });
-    return off;
+    return () => {
+      task.cancel();
+      off();
+    };
   }, []);
 
   async function loadNearby(types: string) {
@@ -151,7 +161,10 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
     setActiveCategory(types);
     setLoadingNearby(true);
     setNearbyError(null);
+    const rid = ++nearbyReqIdRef.current;
     const { pois, errorMsg } = await searchNearby(userPos.lat, userPos.lng, types, 10000, 10);
+    // 丢弃旧请求结果：用户快速切换类型时，只接受最后一次点击对应的返回
+    if (rid !== nearbyReqIdRef.current) return;
     logDebug('plan:loadNearby:done', { types, count: pois.length, err: errorMsg || null });
     setNearbyPois(pois);
     setNearbyError(errorMsg || null);
@@ -196,16 +209,41 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
     else await reload();
   }
 
-  async function onSearchPlace() {
-    if (!searchKeyword.trim()) return;
+  async function onSearchPlace(rawKeyword?: string) {
+    const keyword = (rawKeyword ?? searchKeyword).trim();
+    if (!keyword) return;
+    const rid = ++searchReqIdRef.current;
     setSearching(true);
     setSearchResults([]);
     setSearchError(null);
-    const { pois, errorMsg } = await searchPlaces(searchKeyword.trim());
+    const { pois, errorMsg } = await searchPlaces(keyword);
+    // 只更新最后一次检索，避免“先搜 A 再搜 B，A 的慢返回把 B 覆盖”
+    if (rid !== searchReqIdRef.current) return;
     setSearchResults(pois);
     setSearchError(errorMsg || (pois.length === 0 ? '没有找到匹配的地点，换个关键词试试' : null));
     setSearching(false);
   }
+
+  // 输入防抖：减少每个字符都触发一次高德搜索导致的掉帧。
+  useEffect(() => {
+    if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+    const q = searchKeyword.trim();
+    if (!q) {
+      searchReqIdRef.current += 1; // 让尚未返回的旧请求自动失效
+      setSearchResults([]);
+      setSearchError(null);
+      setSearching(false);
+      return;
+    }
+    // 至少两个字再自动搜，避免单字噪音请求
+    if (q.length < 2) return;
+    searchDebounceRef.current = setTimeout(() => {
+      onSearchPlace(q);
+    }, 280);
+    return () => {
+      if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+    };
+  }, [searchKeyword]);
 
   async function onAddSearchResult(poi: AmapPoi) {
     if (!plan) return;
@@ -336,11 +374,11 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
               placeholderTextColor={C.muted}
               value={searchKeyword}
               onChangeText={setSearchKeyword}
-              onSubmitEditing={onSearchPlace}
+              onSubmitEditing={() => onSearchPlace()}
               returnKeyType="search"
             />
             <Pressable
-              onPress={onSearchPlace}
+              onPress={() => onSearchPlace()}
               disabled={searching}
               style={({ pressed }) => [styles.searchBtn, pressed && styles.pressed]}
             >
