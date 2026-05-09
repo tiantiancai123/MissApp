@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  InteractionManager,
   Modal,
   Platform,
   Pressable,
@@ -25,8 +26,7 @@ import { createPostWithImages, POST_IMAGES_BUCKET, type PostVisibility } from '.
 import { logDebug } from '../lib/debugLog';
 import { getStaleTodayCheckinsForCalendarDay, upsertStaleHubTodayCheckins } from '../lib/hubCache';
 import { DayShareCardModal } from '../components/DayShareCardModal';
-
-const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', muted: '#8B6B78', border: '#FBCFE8', inputBg: '#FFF5F9' };
+import { C } from '../lib/theme';
 
 /** 抽出给首屏 hydrate 与 updateMap 复用（避免 hydrate 时再建一套 map 拼装逻辑分叉） */
 function buildRouteMapHtml(p: SavedPlan, list: Checkin[]): string {
@@ -75,6 +75,8 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
       getStaleTodayCheckinsForCalendarDay(userId, new Date().toISOString().slice(0, 10)) ?? [],
     ),
   );
+  const [mapMounted, setMapMounted] = useState(false);
+  const mapSigRef = useRef('');
   const [finishing, setFinishing] = useState(false);
   const [lastAutoName, setLastAutoName] = useState<string | null>(null);
   const [matchingDone, setMatchingDone] = useState(false);
@@ -82,27 +84,42 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
   const [matchPopup, setMatchPopup] = useState<{ others: Profile[]; placeName: string; matchId: string | null } | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  function checkinsSig(list: Checkin[]): string {
+    // 轻量签名：避免同一份数据重复重建 mapHtml / 触发 WebView 重绘
+    return list.map((c) => `${c.id}:${c.checked_at}:${c.plan_location_id || ''}`).join('|');
+  }
+
   const reload = useCallback(async () => {
     const d = new Date().toISOString().slice(0, 10);
     const { checkins: list } = await loadTodayCheckins(supabase, userId);
     setCheckins(list);
-    setMapHtml(buildRouteMapHtml(plan, list));
+    const sig = checkinsSig(list);
+    if (sig !== mapSigRef.current) {
+      mapSigRef.current = sig;
+      setMapHtml(buildRouteMapHtml(plan, list));
+    }
     upsertStaleHubTodayCheckins(userId, d, list);
     return list;
   }, [userId, plan]);
 
   function updateMap(list: Checkin[]) {
-    setMapHtml(buildRouteMapHtml(plan, list));
+    const sig = checkinsSig(list);
+    if (sig !== mapSigRef.current) {
+      mapSigRef.current = sig;
+      setMapHtml(buildRouteMapHtml(plan, list));
+    }
     upsertStaleHubTodayCheckins(userId, today, list);
   }
 
   useEffect(() => {
-    reload().catch(() => {});
-  }, [reload]);
-
-  useEffect(() => {
-    loadProfile(supabase, userId).then(({ profile }) => setMyProfile(profile));
-  }, [userId]);
+    // 延后到交互后执行，减少切页瞬间的卡顿感
+    const task = InteractionManager.runAfterInteractions(() => {
+      setMapMounted(true);
+      reload().catch(() => {});
+      loadProfile(supabase, userId).then(({ profile }) => setMyProfile(profile));
+    });
+    return () => task.cancel();
+  }, [reload, userId]);
 
   async function consumeAndSync() {
     const pending = await consumePendingCheckins();
@@ -219,7 +236,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
     pos: { lat: number; lng: number },
     cur: Checkin[],
   ): PickedTarget {
-    const checkedLocIds = new Set(cur.map((c) => c.plan_location_id).filter(Boolean) as string[]);
+    const checkedLocIds = new Set(cur.map((c) => c.plan_location_id).filter((id): id is string => id != null));
     const within200 = plan.locations.filter(
       (l) => distanceMeters(pos.lat, pos.lng, l.lat, l.lng) < 200,
     );
@@ -670,7 +687,13 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
 
       {/* 地图（首屏必有 HTML：含计划点或未打卡时的空路线，避免空白占位） */}
       <View style={styles.mapWrap}>
-        <WebView source={{ html: mapHtml }} style={styles.map} scrollEnabled={false} />
+        {mapMounted ? (
+          <WebView source={{ html: mapHtml }} style={styles.map} scrollEnabled={false} />
+        ) : (
+          <View style={styles.mapPlaceholder}>
+            <Text style={styles.mapPlaceholderText}>正在准备路线地图…</Text>
+          </View>
+        )}
       </View>
 
       {/* 操作栏。匹配完成后追踪/手动打卡 disable + 变暗，拍照打卡隐藏。 */}
@@ -831,6 +854,8 @@ const styles = StyleSheet.create({
   dateText: { fontSize: 12, color: C.muted, marginTop: 2 },
   mapWrap: { height: 220, marginHorizontal: 16, borderRadius: 16, overflow: 'hidden', backgroundColor: '#f0f0f0', marginBottom: 12 },
   map: { flex: 1 },
+  mapPlaceholder: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#F8EAF1' },
+  mapPlaceholderText: { fontSize: 12, color: C.muted, fontWeight: '600' },
   actionBar: { flexDirection: 'row', paddingHorizontal: 16, gap: 8, marginBottom: 12, flexWrap: 'wrap' },
   primaryBtn: { flex: 1, backgroundColor: C.primary, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
   primaryBtnText: { color: '#fff', fontWeight: '700', fontSize: 13 },

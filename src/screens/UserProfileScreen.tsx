@@ -1,11 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, InteractionManager, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import { loadProfile, profileFromHeroPrefetch, type Profile, type ProfileHeroPrefetch } from '../lib/profileApi';
 import { loadEnrichedPosts, type EnrichedPost } from '../lib/footprintsApi';
-
-const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', muted: '#8B6B78', border: '#FBCFE8', inputBg: '#FFF5F9' };
+import { C } from '../lib/theme';
 
 type Props = {
   userId: string;
@@ -27,34 +26,36 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
 
   useEffect(() => {
     let alive = true;
-    (async () => {
-      setExtrasLoading(true);
-      try {
-        const sevenDaysAgo = new Date();
-        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    const task = InteractionManager.runAfterInteractions(() => {
+      (async () => {
+        setExtrasLoading(true);
+        try {
+          const sevenDaysAgo = new Date();
+          sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
-        const [{ profile: p }, chkRes, { posts: userPosts }] = await Promise.all([
-          loadProfile(supabase, userId),
-          supabase
-            .from('checkins')
-            .select('place_name, checked_at')
-            .eq('user_id', userId)
-            .not('plan_location_id', 'is', null)
-            .gte('checked_at', sevenDaysAgo.toISOString())
-            .order('checked_at', { ascending: false })
-            .limit(20),
-          loadEnrichedPosts(supabase, currentUserId || userId, 'user', userId),
-        ]);
-        if (!alive) return;
+          const [{ profile: p }, chkRes, { posts: userPosts }] = await Promise.all([
+            loadProfile(supabase, userId),
+            supabase
+              .from('checkins')
+              .select('place_name, checked_at')
+              .eq('user_id', userId)
+              .not('plan_location_id', 'is', null)
+              .gte('checked_at', sevenDaysAgo.toISOString())
+              .order('checked_at', { ascending: false })
+              .limit(20),
+            loadEnrichedPosts(supabase, currentUserId || userId, 'user', userId),
+          ]);
+          if (!alive) return;
 
-        setProfile(p);
-        setPlaces((chkRes.data || []) as RecentPlace[]);
-        setPosts(userPosts);
-      } finally {
-        if (alive) setExtrasLoading(false);
-      }
-    })();
-    return () => { alive = false; };
+          setProfile(p);
+          setPlaces((chkRes.data || []) as RecentPlace[]);
+          setPosts(userPosts);
+        } finally {
+          if (alive) setExtrasLoading(false);
+        }
+      })();
+    });
+    return () => { alive = false; task.cancel(); };
   }, [userId, currentUserId]);
 
   const hidden = profile?.visibility === 'hidden';
