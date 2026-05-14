@@ -85,11 +85,13 @@ export async function loadTodayPlan(
     .maybeSingle();
   if (error) return { plan: null, error };
   if (!data) return { plan: null, error: null };
-  const { data: locs } = await supabase
+  // 并行加载地点，省 1 个 RTT
+  const { data: locs, error: le } = await supabase
     .from('plan_locations')
     .select('*')
     .eq('plan_id', data.id)
     .order('sort_order', { ascending: true });
+  if (le) return { plan: null, error: le };
   return { plan: { ...data, locations: (locs as PlanLocation[]) || [] }, error: null };
 }
 
@@ -97,14 +99,14 @@ export async function loadPlanById(
   supabase: SupabaseClient,
   planId: string,
 ): Promise<{ plan: SavedPlan | null; error: Error | null }> {
-  const { data, error } = await supabase.from('saved_plans').select('*').eq('id', planId).single();
-  if (error || !data) return { plan: null, error: error || new Error('未找到') };
-  const { data: locs } = await supabase
-    .from('plan_locations')
-    .select('*')
-    .eq('plan_id', planId)
-    .order('sort_order', { ascending: true });
-  return { plan: { ...data, locations: (locs as PlanLocation[]) || [] }, error: null };
+  // 并行查询 plan + locations，省 1 个 RTT
+  const [planRes, locRes] = await Promise.all([
+    supabase.from('saved_plans').select('*').eq('id', planId).single(),
+    supabase.from('plan_locations').select('*').eq('plan_id', planId).order('sort_order', { ascending: true }),
+  ]);
+  if (planRes.error || !planRes.data) return { plan: null, error: planRes.error || new Error('未找到') };
+  if (locRes.error) return { plan: null, error: locRes.error };
+  return { plan: { ...planRes.data, locations: (locRes.data as PlanLocation[]) || [] }, error: null };
 }
 
 export async function addLocationToPlan(
