@@ -19,7 +19,9 @@
         "ITSAppUsesNonExemptEncryption": false,
         "NSLocationWhenInUseUsageDescription": "用于追踪你今日的出游路线，自动打卡到过的地方。",
         "NSLocationAlwaysAndWhenInUseUsageDescription": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。",
-        "NSLocationAlwaysUsageDescription": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。"
+        "NSLocationAlwaysUsageDescription": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。",
+        "NSPhotoLibraryUsageDescription": "用于上传头像和发布今日动态图片。",
+        "NSCameraUsageDescription": "用于拍摄并发布今日动态图片或更换头像。"
       }
     },
     "android": {

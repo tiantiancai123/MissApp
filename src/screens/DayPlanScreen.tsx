@@ -12,19 +12,7 @@ import { supabase } from '../lib/supabase';
 import { savePlan } from '../lib/plansApi';
 import { generateDayOutPlan } from '../lib/dayOutPlan';
 import { generateAiPlan, isAiConfigured } from '../lib/aiPlan';
-
-const C = {
-  bg: '#FFF1F5',
-  card: '#FFFFFF',
-  primary: '#DB2777',
-  primaryDark: '#BE185D',
-  text: '#1C1917',
-  muted: '#8B6B78',
-  border: '#FBCFE8',
-  inputBg: '#FFF5F9',
-  placeholder: '#A89098',
-  success: '#059669',
-};
+import { C } from '../lib/theme';
 
 type Props = {
   userId: string;

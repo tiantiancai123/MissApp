@@ -6,16 +6,28 @@
   "build": {
     "development": {
       "developmentClient": true,
-      "distribution": "internal"
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://ddnvnfwszgtcfznrhqyu.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y"
+      }
     },
     "preview": {
       "distribution": "internal",
       "android": {
         "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://ddnvnfwszgtcfznrhqyu.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y"
       }
     },
     "production": {
-      "autoIncrement": true
+      "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://ddnvnfwszgtcfznrhqyu.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y"
+      }
     }
   },
   "submit": {

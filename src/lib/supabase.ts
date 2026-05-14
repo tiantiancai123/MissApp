@@ -21,7 +21,12 @@ export async function createDemoUser(name: string) {
   return { data, error };
 }
 
-export async function createCheckin(user_id: string, place_id: string, checkin_at = new Date().toISOString(), duration_minutes = 90) {
+export async function createCheckin(
+  user_id: string,
+  place_id: string,
+  checkin_at = new Date().toISOString(),
+  duration_minutes = 90,
+) {
   const { data, error } = await supabase
     .from('checkins')
     .insert([{ user_id, place_id, checkin_at, duration_minutes }])
@@ -33,7 +38,14 @@ export async function createCheckin(user_id: string, place_id: string, checkin_a
 export async function uploadFootprintMeta(user_id: string, checkin_id: string, storage_path: string) {
   const { data, error } = await supabase
     .from('footprints')
-    .insert([{ user_id, checkin_id, storage_path, expires_at: new Date(Date.now()+72*3600*1000).toISOString() }])
+    .insert([
+      {
+        user_id,
+        checkin_id,
+        storage_path,
+        expires_at: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+      },
+    ])
     .select('*')
     .single();
   return { data, error };

@@ -7,8 +7,8 @@ import { Image } from '../components/CachedImage';
 import * as ImagePicker from 'expo-image-picker';
 import { supabase } from '../lib/supabase';
 import { loadProfile, updateProfile, uploadAvatar, type Profile } from '../lib/profileApi';
+import { C } from '../lib/theme';
 
-const C = { bg: '#FFF1F5', card: '#fff', primary: '#DB2777', text: '#1C1917', muted: '#8B6B78', border: '#FBCFE8', inputBg: '#FFF5F9' };
 
 type Props = {
   userId: string;

@@ -27,6 +27,7 @@ import {
   type EnrichedPost,
 } from '../lib/footprintsApi';
 import type { ProfileHeroPrefetch } from '../lib/profileApi';
+import { ModerationActionsModal } from './ModerationActionsModal';
 import { C } from '../lib/theme';
 
 type Props = {
@@ -69,6 +70,8 @@ export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
   const [publishing, setPublishing] = useState(false);
   const [commentText, setCommentText] = useState<Record<string, string>>({});
   const [replyTarget, setReplyTarget] = useState<{ postId: string; name: string } | null>(null);
+  /** 当前正在被「⋯」操作的帖子（控制 ModerationActionsModal 显示） */
+  const [moderationTarget, setModerationTarget] = useState<EnrichedPost | null>(null);
 
   const load = useCallback(async () => {
     const { posts: list, error } = await loadEnrichedPosts(supabase, userId, tab === 'feed' ? 'feed' : 'mine');
@@ -246,7 +249,16 @@ export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
             >
               <Text style={styles.deletePostText}>删除</Text>
             </Pressable>
-          ) : null}
+          ) : (
+            <Pressable
+              onPress={() => setModerationTarget(item)}
+              hitSlop={10}
+              accessibilityLabel="举报或屏蔽该用户"
+              style={({ pressed }) => [styles.moreBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.moreBtnText}>⋯</Text>
+            </Pressable>
+          )}
         </View>
         {item.body ? <Text style={styles.postBody}>{item.body}</Text> : null}
         {item.imageUrls.length > 0 ? (
@@ -346,6 +358,24 @@ export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
         </Pressable>
       </View>
       <Text style={styles.hint}>登录用户均可浏览与互动（方案 A：全站可见）</Text>
+
+      {moderationTarget ? (
+        <ModerationActionsModal
+          visible={!!moderationTarget}
+          currentUserId={userId}
+          targetUserId={moderationTarget.author_id}
+          targetName={moderationTarget.author_name || '该用户'}
+          reportTarget={{ type: 'post', id: moderationTarget.id }}
+          onClose={() => setModerationTarget(null)}
+          onBlocked={() => {
+            // 屏蔽后立即从列表移除
+            const blockedAuthor = moderationTarget.author_id;
+            setModerationTarget(null);
+            setPosts((prev) => prev.filter((p) => p.author_id !== blockedAuthor));
+          }}
+          onReported={() => setModerationTarget(null)}
+        />
+      ) : null}
 
       <FlatList
         data={posts}
@@ -492,6 +522,8 @@ const styles = StyleSheet.create({
     backgroundColor: '#FEF2F2',
   },
   deletePostText: { fontSize: 12, fontWeight: '600', color: C.danger },
+  moreBtn: { paddingHorizontal: 8, paddingVertical: 2 },
+  moreBtnText: { fontSize: 22, color: C.muted, fontWeight: '700', lineHeight: 22 },
   postBody: { fontSize: 15, lineHeight: 22, color: C.text, marginBottom: 8 },
   imgRow: { marginBottom: 8, maxHeight: 160 },
   postImg: { width: 140, height: 140, borderRadius: 10, marginRight: 8, backgroundColor: C.inputBg },

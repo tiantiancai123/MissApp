@@ -27,6 +27,7 @@ function matchProfileToHero(p: Profile | null | undefined): ProfileHeroPrefetch 
 }
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
 import { UserProfileScreen } from './UserProfileScreen';
+import { ModerationActionsModal } from '../components/ModerationActionsModal';
 import { C } from '../lib/theme';
 
 type Props = {
@@ -84,6 +85,8 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   const [sending, setSending] = useState(false);
   const [viewingProfileId, setViewingProfileId] = useState<string | null>(null);
   const [viewingProfileHero, setViewingProfileHero] = useState<ProfileHeroPrefetch | null>(null);
+  /** 聊天右上角「⋯」打开的举报/屏蔽 modal */
+  const [chatModerationOpen, setChatModerationOpen] = useState(false);
 
   const openUserProfile = (targetId: string, hero?: ProfileHeroPrefetch | null) => {
     setViewingProfileId(targetId);
@@ -501,10 +504,38 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
               <Text style={styles.dateText}>在 {activeMatch.match_date} 去过相同地方 🌸</Text>
             </View>
           </Pressable>
-          <Pressable onPress={() => setShowTimeline((v) => !v)} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
-            <Text style={styles.headerActionText}>{showTimeline ? '收起' : '共同足迹'}</Text>
-          </Pressable>
+          <View style={styles.chatHeaderActions}>
+            <Pressable onPress={() => setShowTimeline((v) => !v)} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
+              <Text style={styles.headerActionText}>{showTimeline ? '收起' : '共同足迹'}</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setChatModerationOpen(true)}
+              hitSlop={10}
+              accessibilityLabel="举报或屏蔽该用户"
+              style={({ pressed }) => [pressed && styles.pressed, styles.chatHeaderMore]}
+            >
+              <Text style={styles.chatHeaderMoreText}>⋯</Text>
+            </Pressable>
+          </View>
         </View>
+
+        <ModerationActionsModal
+          visible={chatModerationOpen}
+          currentUserId={userId}
+          targetUserId={activeMatch.other_user_id}
+          targetName={other?.user_name || '该用户'}
+          reportTarget={{ type: 'user', id: activeMatch.other_user_id }}
+          onClose={() => setChatModerationOpen(false)}
+          onBlocked={() => {
+            // 屏蔽后：删除这条匹配（聊天 + 历史一并清掉），回到列表
+            setChatModerationOpen(false);
+            (async () => {
+              await deleteMatch(supabase, activeMatch.id).catch(() => {});
+              closeChat();
+              await loadMatches();
+            })();
+          }}
+        />
 
         {showTimeline && (
           <View style={styles.timelineBox}>
@@ -1215,6 +1246,9 @@ const styles = StyleSheet.create({
   title: { fontSize: 16, fontWeight: '700', color: C.text },
   dateText: { fontSize: 11, color: C.muted, marginTop: 2 },
   headerActionText: { fontSize: 13, color: C.primary, fontWeight: '600' },
+  chatHeaderActions: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  chatHeaderMore: { paddingHorizontal: 4 },
+  chatHeaderMoreText: { fontSize: 22, color: C.muted, fontWeight: '700', lineHeight: 22 },
   chatHeaderInner: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, marginHorizontal: 12 },
   chatHeaderAvatar: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#F3E8FF' },
   chatHeaderAvatarPlaceholder: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center' },

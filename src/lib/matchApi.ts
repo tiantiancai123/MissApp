@@ -104,9 +104,9 @@ export async function triggerMatching(
     othersCount: Number(d.othersCount) || 0,
     matchedUsers: Number(d.matchedUsers) || 0,
     inserted: Number(d.inserted) || 0,
-    newlyCreated: Array.isArray(d.newlyCreated) ? (d.newlyCreated as string[]) : [],
-    reunited: Array.isArray(d.reunited) ? (d.reunited as string[]) : [],
-    insertErrors: Array.isArray(d.insertErrors) ? (d.insertErrors as string[]) : [],
+    newlyCreated: Array.isArray(d.newlyCreated) ? d.newlyCreated.map(String) : [],
+    reunited: Array.isArray(d.reunited) ? d.reunited.map(String) : [],
+    insertErrors: Array.isArray(d.insertErrors) ? d.insertErrors.map(String) : [],
   };
 }
 
@@ -115,14 +115,28 @@ export async function loadMyMatches(
   supabase: SupabaseClient,
   userId: string,
 ): Promise<{ matches: Match[]; error: Error | null }> {
-  const { data, error } = await supabase
-    .from('matches')
-    .select('*')
-    .or(`user_a.eq.${userId},user_b.eq.${userId}`)
-    .order('created_at', { ascending: false });
+  // 并行：matches + 我屏蔽了哪些用户（拉到后客户端过滤）
+  const [matchesRes, blocksRes] = await Promise.all([
+    supabase
+      .from('matches')
+      .select('*')
+      .or(`user_a.eq.${userId},user_b.eq.${userId}`)
+      .order('created_at', { ascending: false }),
+    supabase.from('user_blocks').select('blocked').eq('blocker', userId),
+  ]);
 
-  if (error) return { matches: [], error };
-  if (!data?.length) return { matches: [], error: null };
+  if (matchesRes.error) return { matches: [], error: matchesRes.error };
+  const allRows = matchesRes.data || [];
+  if (!allRows.length) return { matches: [], error: null };
+
+  const blockedSet = new Set<string>(
+    (blocksRes.data || []).map((r: { blocked: string }) => r.blocked),
+  );
+  const data = allRows.filter((m) => {
+    const other = m.user_a === userId ? m.user_b : m.user_a;
+    return !blockedSet.has(other);
+  });
+  if (!data.length) return { matches: [], error: null };
 
   const otherIds = data.map((m) => (m.user_a === userId ? m.user_b : m.user_a));
   const profileMap = await loadProfiles(supabase, [...new Set(otherIds)]);

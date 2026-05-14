@@ -1,18 +1,32 @@
 import React from 'react';
-import { ActivityIndicator, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Linking, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { C } from '../lib/theme';
 
 type Props = {
   visible: boolean;
   userEmail: string | null;
   loading: boolean;
+  /** 有值时展示「隐私政策」并打开该 URL */
+  privacyPolicyUrl?: string | null;
   onClose: () => void;
   onEditProfile: () => void;
   onOpenDebug: () => void;
   onLogout: () => void;
+  /** 应用内账号删除（Apple 5.1.1(v) 强制）。父层负责二次确认 + 调用 Edge Function */
+  onDeleteAccount?: () => void;
 };
 
-export function SettingsModal({ visible, userEmail, loading, onClose, onEditProfile, onOpenDebug, onLogout }: Props) {
+export function SettingsModal({
+  visible,
+  userEmail,
+  loading,
+  privacyPolicyUrl,
+  onClose,
+  onEditProfile,
+  onOpenDebug,
+  onLogout,
+  onDeleteAccount,
+}: Props) {
   return (
     <Modal
       visible={visible}
@@ -50,6 +64,19 @@ export function SettingsModal({ visible, userEmail, loading, onClose, onEditProf
               <Text style={[styles.outlineBtnText, { color: C.primary }]}>编辑个人资料</Text>
             </Pressable>
 
+            {privacyPolicyUrl ? (
+              <Pressable
+                onPress={() => {
+                  void Linking.openURL(privacyPolicyUrl);
+                }}
+                style={({ pressed }) => [styles.outlineBtn, { marginTop: 4 }, pressed && styles.pressed]}
+                accessibilityRole="link"
+                accessibilityLabel="打开隐私政策"
+              >
+                <Text style={styles.outlineBtnText}>隐私政策</Text>
+              </Pressable>
+            ) : null}
+
             <Pressable
               onPress={() => { onClose(); onOpenDebug(); }}
               style={({ pressed }) => [styles.outlineBtn, { marginTop: 4 }, pressed && styles.pressed]}
@@ -68,6 +95,17 @@ export function SettingsModal({ visible, userEmail, loading, onClose, onEditProf
                 <Text style={styles.outlineBtnText}>退出登录</Text>
               )}
             </Pressable>
+
+            {onDeleteAccount ? (
+              <Pressable
+                onPress={onDeleteAccount}
+                disabled={loading}
+                accessibilityLabel="注销账号"
+                style={({ pressed }) => [styles.dangerBtn, pressed && styles.pressed, loading && styles.outlineBtnDisabled]}
+              >
+                <Text style={styles.dangerBtnText}>注销账号</Text>
+              </Pressable>
+            ) : null}
           </View>
         </View>
       </View>
@@ -103,5 +141,11 @@ const styles = StyleSheet.create({
   },
   outlineBtnText: { fontSize: 14, fontWeight: '700', color: C.text },
   outlineBtnDisabled: { opacity: 0.5 },
+  dangerBtn: {
+    marginTop: 12,
+    borderWidth: 1, borderColor: '#FECACA', borderRadius: 12, paddingVertical: 12,
+    alignItems: 'center', backgroundColor: '#FEF2F2',
+  },
+  dangerBtnText: { fontSize: 13, fontWeight: '700', color: '#B91C1C' },
   pressed: { opacity: 0.7 },
 });

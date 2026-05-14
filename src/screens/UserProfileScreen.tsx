@@ -4,6 +4,7 @@ import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import { loadProfile, profileFromHeroPrefetch, type Profile, type ProfileHeroPrefetch } from '../lib/profileApi';
 import { loadEnrichedPosts, type EnrichedPost } from '../lib/footprintsApi';
+import { ModerationActionsModal } from '../components/ModerationActionsModal';
 import { C } from '../lib/theme';
 
 type Props = {
@@ -23,6 +24,9 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
   const [extrasLoading, setExtrasLoading] = useState(true);
 
   const [tab, setTab] = useState<'places' | 'posts'>('places');
+  const [moderationOpen, setModerationOpen] = useState(false);
+
+  const showModerationEntry = !!currentUserId && currentUserId !== userId;
 
   useEffect(() => {
     let alive = true;
@@ -67,8 +71,31 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
           <Text style={styles.backText}>‹ 返回</Text>
         </Pressable>
         <Text style={styles.title}>个人主页</Text>
-        <View style={{ width: 50 }} />
+        {showModerationEntry ? (
+          <Pressable
+            onPress={() => setModerationOpen(true)}
+            hitSlop={10}
+            accessibilityLabel="举报或屏蔽该用户"
+            style={({ pressed }) => [pressed && styles.pressed, { width: 50, alignItems: 'flex-end' }]}
+          >
+            <Text style={styles.moreBtnText}>⋯</Text>
+          </Pressable>
+        ) : (
+          <View style={{ width: 50 }} />
+        )}
       </View>
+
+      {showModerationEntry && currentUserId ? (
+        <ModerationActionsModal
+          visible={moderationOpen}
+          currentUserId={currentUserId}
+          targetUserId={userId}
+          targetName={profile?.user_name || '该用户'}
+          reportTarget={{ type: 'user', id: userId }}
+          onClose={() => setModerationOpen(false)}
+          onBlocked={onBack}
+        />
+      ) : null}
 
       <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 40 }}>
         <View style={styles.hero}>
@@ -194,5 +221,6 @@ const styles = StyleSheet.create({
 
   emptyBox: { padding: 20, alignItems: 'center', backgroundColor: C.card, borderRadius: 12, borderWidth: 1, borderColor: C.border },
   emptyText: { fontSize: 13, color: C.muted },
+  moreBtnText: { fontSize: 22, color: C.muted, fontWeight: '700', lineHeight: 22 },
   pressed: { opacity: 0.85 },
 });

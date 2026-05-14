@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  InteractionManager,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -63,19 +64,21 @@ export function TodayCompletedScreen({ userId, onBack, onOpenMatchChat, onOpenPl
 
   useEffect(() => {
     let mounted = true;
-    (async () => {
-      const [{ plans }, { checkins }, { matches }] = await Promise.all([
-        loadMyPlans(supabase, userId),
-        loadTodayCheckins(supabase, userId),
-        loadMyMatches(supabase, userId),
-      ]);
-      if (!mounted) return;
-      setTodayPlans(plans.filter((p) => p.plan_date === today));
-      setTodayCheckins(checkins);
-      setTodayMatches(matches.filter((m) => m.match_date === today));
-      setRefreshing(false);
-    })();
-    return () => { mounted = false; };
+    const task = InteractionManager.runAfterInteractions(() => {
+      (async () => {
+        const [{ plans }, { checkins }, { matches }] = await Promise.all([
+          loadMyPlans(supabase, userId),
+          loadTodayCheckins(supabase, userId),
+          loadMyMatches(supabase, userId),
+        ]);
+        if (!mounted) return;
+        setTodayPlans(plans.filter((p) => p.plan_date === today));
+        setTodayCheckins(checkins);
+        setTodayMatches(matches.filter((m) => m.match_date === today));
+        setRefreshing(false);
+      })();
+    });
+    return () => { mounted = false; task.cancel(); };
   }, [userId, today]);
 
   return (

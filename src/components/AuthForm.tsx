@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -13,6 +14,11 @@ import {
 import { C } from '../lib/theme';
 
 type AuthMode = 'login' | 'register';
+
+const PRIVACY_URL =
+  (process.env.EXPO_PUBLIC_PRIVACY_POLICY_URL && process.env.EXPO_PUBLIC_PRIVACY_POLICY_URL.trim()) || '';
+const TERMS_URL =
+  (process.env.EXPO_PUBLIC_TERMS_URL && process.env.EXPO_PUBLIC_TERMS_URL.trim()) || '';
 
 type Props = {
   mode: AuthMode;
@@ -32,6 +38,15 @@ export function AuthForm({
   mode, email, password, displayName, loading, formError,
   onModeChange, onEmailChange, onPasswordChange, onDisplayNameChange, onSubmit,
 }: Props) {
+  // 注册时必须勾选「同意《用户协议》《隐私政策》」（Apple 1.2 / 国内安卓商店常见自审项）
+  const [agreed, setAgreed] = useState(false);
+  const requireAgreement = mode === 'register';
+  const submitDisabled = loading || (requireAgreement && !agreed);
+
+  const handleSubmit = () => {
+    if (requireAgreement && !agreed) return;
+    onSubmit();
+  };
   return (
     <KeyboardAvoidingView
       style={styles.flex}
@@ -124,14 +139,41 @@ export function AuthForm({
             </View>
           ) : null}
 
+          {/* 注册时强制勾选协议 */}
+          {requireAgreement ? (
+            <Pressable
+              onPress={() => setAgreed((v) => !v)}
+              style={styles.agreeRow}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: agreed }}
+              accessibilityLabel="同意用户协议与隐私政策"
+            >
+              <View style={[styles.checkbox, agreed && styles.checkboxChecked]}>
+                {agreed ? <Text style={styles.checkboxMark}>✓</Text> : null}
+              </View>
+              <Text style={styles.agreeText}>
+                我已阅读并同意
+                <Text
+                  style={styles.agreeLink}
+                  onPress={() => TERMS_URL && Linking.openURL(TERMS_URL)}
+                >《用户协议》</Text>
+                与
+                <Text
+                  style={styles.agreeLink}
+                  onPress={() => PRIVACY_URL && Linking.openURL(PRIVACY_URL)}
+                >《隐私政策》</Text>
+              </Text>
+            </Pressable>
+          ) : null}
+
           {/* Submit */}
           <Pressable
-            onPress={onSubmit}
-            disabled={loading}
+            onPress={handleSubmit}
+            disabled={submitDisabled}
             style={({ pressed }) => [
               styles.primaryBtn,
-              loading && styles.primaryBtnDisabled,
-              pressed && !loading && styles.primaryBtnPressed,
+              submitDisabled && styles.primaryBtnDisabled,
+              pressed && !submitDisabled && styles.primaryBtnPressed,
             ]}
           >
             {loading ? (
@@ -197,5 +239,14 @@ const styles = StyleSheet.create({
   },
   formErrorText: { fontSize: 13, color: '#B91C1C', lineHeight: 19 },
   footer: { textAlign: 'center', marginTop: 22, fontSize: 12, color: C.muted },
+  agreeRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, marginTop: 4, marginBottom: 12, paddingHorizontal: 2 },
+  checkbox: {
+    width: 18, height: 18, borderRadius: 4, borderWidth: 1.5, borderColor: C.border,
+    backgroundColor: C.inputBg, alignItems: 'center', justifyContent: 'center', marginTop: 2,
+  },
+  checkboxChecked: { backgroundColor: C.primary, borderColor: C.primary },
+  checkboxMark: { color: '#fff', fontSize: 12, fontWeight: '800', lineHeight: 14 },
+  agreeText: { flex: 1, fontSize: 12, color: C.muted, lineHeight: 18 },
+  agreeLink: { color: C.primary, fontWeight: '600' },
   pressed: { opacity: 0.7 },
 });

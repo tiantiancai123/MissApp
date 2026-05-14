@@ -2,6 +2,8 @@ node_modules/
 .expo/
 .expo-shared/
 .env
+.env.*
+!.env.example
 .vscode/
 .DS_Store
 

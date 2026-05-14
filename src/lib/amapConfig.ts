@@ -15,5 +15,9 @@
  *   https://console.amap.com/dev/key/app
  */
 
-/** 高德 JS API KEY（用于 WebView 内 <script src="webapi.amap.com/maps?key=..."> 渲染地图） */
-export const AMAP_JS_KEY = 'Yb56fd9f859736d0d2861d8edd93a2be7';
+/** 高德 JS API KEY（建议用 EXPO_PUBLIC_AMAP_JS_KEY 注入；未设置时使用下述开发默认值） */
+const FALLBACK_AMAP_JS_KEY = 'Yb56fd9f859736d0d2861d8edd93a2be7';
+
+export const AMAP_JS_KEY =
+  (process.env.EXPO_PUBLIC_AMAP_JS_KEY && process.env.EXPO_PUBLIC_AMAP_JS_KEY.trim()) ||
+  FALLBACK_AMAP_JS_KEY;

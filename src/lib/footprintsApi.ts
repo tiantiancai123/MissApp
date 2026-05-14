@@ -97,9 +97,22 @@ export async function loadEnrichedPosts(
     q = q.eq('visibility', 'public');
   }
 
-  const { data: posts, error: pe } = await q;
+  const [postsRes, blocksRes] = await Promise.all([
+    q,
+    supabase.from('user_blocks').select('blocked').eq('blocker', currentUserId),
+  ]);
+  const { data: postsRaw, error: pe } = postsRes;
   if (pe) return { posts: [], error: pe };
-  if (!posts?.length) return { posts: [], error: null };
+  if (!postsRaw?.length) return { posts: [], error: null };
+
+  // 客户端过滤：屏蔽的用户的动态全部不展示（mine 模式不过滤——是自己）
+  const blockedSet = new Set<string>(
+    (blocksRes.data || []).map((r: { blocked: string }) => r.blocked),
+  );
+  const posts = mode === 'mine'
+    ? postsRaw
+    : postsRaw.filter((p) => !blockedSet.has(p.author_id));
+  if (!posts.length) return { posts: [], error: null };
 
   const postIds = posts.map((p) => p.id);
   const authorIds = [...new Set(posts.map((p) => p.author_id))];
@@ -166,7 +179,7 @@ export async function loadEnrichedPosts(
       author_visibility: ap?.visibility ?? 'public',
       body: p.body,
       created_at: p.created_at,
-      visibility: ((p as any).visibility as PostVisibility) || 'public',
+      visibility: (p.visibility as PostVisibility) || 'public',
       imageUrls: imgs.map((i) => publicUrl(supabase, i.storage_path)),
       likeCount: likes.length,
       likedByMe: likes.includes(currentUserId),

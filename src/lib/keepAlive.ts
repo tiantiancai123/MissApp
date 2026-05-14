@@ -21,7 +21,17 @@ import { supabase } from './supabase';
  *   ping 失败完全静默，不影响任何业务。
  */
 
-const PING_INTERVAL_MS = 4 * 60 * 1000; // 4 分钟
+const DEFAULT_PING_INTERVAL_MS = 4 * 60 * 1000; // 4 分钟
+const MIN_PING_MS = 3 * 60 * 1000;
+const MAX_PING_MS = 15 * 60 * 1000;
+
+function getPingIntervalMs(): number {
+  const raw = process.env.EXPO_PUBLIC_EDGE_KEEPALIVE_INTERVAL_MS;
+  if (!raw) return DEFAULT_PING_INTERVAL_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_PING_INTERVAL_MS;
+  return Math.min(Math.max(Math.floor(n), MIN_PING_MS), MAX_PING_MS);
+}
 
 /**
  * 是否同时 ping `ai-plan` Function。
@@ -32,7 +42,7 @@ const PING_INTERVAL_MS = 4 * 60 * 1000; // 4 分钟
  *
  * 部署完一次 `supabase functions deploy ai-plan` 之后，把这里改成 true 即可。
  */
-const ENABLE_AI_PLAN_PING = false;
+const ENABLE_AI_PLAN_PING = true;
 
 const PING_TARGETS: Array<{ fn: 'ai-plan' | 'amap-proxy'; body: Record<string, unknown> }> = [
   // amap-proxy：即使是老版本，收到 unknown action 也只是 400 不会调用高德 API，
@@ -58,7 +68,7 @@ function startTimer() {
   if (timer) return;
   // 立刻打一发，再每 4 分钟一次
   pingOnce();
-  timer = setInterval(pingOnce, PING_INTERVAL_MS);
+  timer = setInterval(pingOnce, getPingIntervalMs());
 }
 
 function stopTimer() {

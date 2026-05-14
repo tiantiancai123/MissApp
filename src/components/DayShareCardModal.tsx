@@ -13,16 +13,7 @@ import { Image } from './CachedImage';
 import type { Checkin } from '../lib/checkinApi';
 import { distanceMeters } from '../lib/checkinApi';
 import type { Profile } from '../lib/profileApi';
-
-const C = {
-  bg: '#FFF1F5',
-  card: '#fff',
-  primary: '#DB2777',
-  text: '#1C1917',
-  muted: '#8B6B78',
-  border: '#FBCFE8',
-  shimmer: '#FBCFE8',
-};
+import { C } from '../lib/theme';
 
 type Props = {
   visible: boolean;
@@ -216,7 +207,7 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     padding: 22,
     borderWidth: 2,
-    borderColor: C.shimmer,
+    borderColor: C.border,
     shadowColor: C.primary,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.15,

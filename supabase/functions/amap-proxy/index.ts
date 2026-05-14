@@ -9,7 +9,7 @@
 //   { action: 'ip-locate',      ip? }                ← ip 可选，省略则取请求端公网 IP
 //
 // 部署：
-//   supabase secrets set AMAP_WEB_KEY=20504c68051b8ace08c1d5aaa12914cd
+//   supabase secrets set AMAP_WEB_KEY=<your-amap-web-service-key>
 //   supabase functions deploy amap-proxy
 //
 // 客户端调用：
@@ -271,6 +271,48 @@ async function ipLocate(
   }
 }
 
+// ---------- 限频（per-isolate 内存桶）----------
+//
+// 用户 token 一旦泄漏，就可能被反复调用 amap-proxy 刷我们的高德配额。
+// 这里在 isolate 内存里做最简限频：每个 (user_id 或 IP) 60 秒内最多 RATE_LIMIT_MAX 次。
+// 冷启动 isolate 会重置——足以挡掉 1 个用户在 1 个会话里反复点滥用，
+// 真正"分布式刷库"还得靠 Supabase 项目 / Cloudflare 上层兜底。
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX = 60; // 60 次/分钟，业务最忙路径（搜索 + 反查 + 附近）合起来也用不到
+
+const rateLimitBuckets = new Map<string, number[]>();
+
+function rateLimitKey(req: Request): string {
+  // 优先按 JWT sub（用户）限频；没有 JWT 就按 IP（未登录用户走 anon key）
+  const auth = req.headers.get('authorization') || '';
+  const m = auth.match(/^Bearer\s+([\w-]+\.[\w-]+\.[\w-]+)$/);
+  if (m) {
+    try {
+      const payload = JSON.parse(atob(m[1].split('.')[1]));
+      if (payload?.sub) return `u:${payload.sub}`;
+    } catch { /* 忽略 — 退化为 IP */ }
+  }
+  const ip =
+    req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    req.headers.get('cf-connecting-ip') ||
+    'anon';
+  return `ip:${ip}`;
+}
+
+function checkRateLimit(key: string): boolean {
+  const now = Date.now();
+  const arr = rateLimitBuckets.get(key) || [];
+  const recent = arr.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+  if (recent.length >= RATE_LIMIT_MAX) {
+    rateLimitBuckets.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  rateLimitBuckets.set(key, recent);
+  return true;
+}
+
 // ---------- HTTP 入口 ----------
 
 Deno.serve(async (req: Request) => {
@@ -289,6 +331,10 @@ Deno.serve(async (req: Request) => {
   // 保活路径：客户端会每隔几分钟发 { action: 'ping' } 把 isolate 唤醒。
   // 故意放在 AMAP_WEB_KEY 校验之前，这样即使 key 没设/被 revoke 也不影响保活。
   if (action === 'ping') return jsonResponse({ ok: true, pong: true });
+
+  if (!checkRateLimit(rateLimitKey(req))) {
+    return jsonResponse({ error: '调用过于频繁，请稍后再试' }, 429);
+  }
 
   const apiKey = Deno.env.get('AMAP_WEB_KEY');
   if (!apiKey) {

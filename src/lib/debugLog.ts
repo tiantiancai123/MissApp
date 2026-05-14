@@ -17,7 +17,9 @@ export function logDebug(tag: string, data?: any): void {
   for (const fn of listeners) {
     try { fn(); } catch {}
   }
-  try { console.log('[' + tag + ']', data); } catch {}
+  if (typeof __DEV__ !== 'undefined' && __DEV__) {
+    try { console.log('[' + tag + ']', data); } catch {}
+  }
 }
 
 export function getDebugLogs(): DebugEntry[] {
