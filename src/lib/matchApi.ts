@@ -1,6 +1,18 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { loadProfiles, type Profile } from './profileApi';
 
+export type MatchUserSettings = {
+  match_id: string;
+  user_id: string;
+  deleted_at: string | null;
+  muted: boolean;
+  pinned: boolean;
+  background_url: string | null;
+  background_preset: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 export type Match = {
   id: string;
   user_a: string;
@@ -34,6 +46,8 @@ export type Match = {
   unread: number;
   /** 最近一条消息预览（可选） */
   last_message?: { body: string; created_at: string; sender_id: string } | null;
+  user_settings?: MatchUserSettings | null;
+  is_blocked_by_me?: boolean;
 };
 
 export type Message = {
@@ -44,6 +58,8 @@ export type Message = {
   sender_avatar: string | null;
   body: string;
   created_at: string;
+  localStatus?: 'sending' | 'sent' | 'failed';
+  localError?: string;
 };
 
 export type MatchDebugInfo = {
@@ -132,17 +148,22 @@ export async function loadMyMatches(
   const blockedSet = new Set<string>(
     (blocksRes.data || []).map((r: { blocked: string }) => r.blocked),
   );
-  const data = allRows.filter((m) => {
-    const other = m.user_a === userId ? m.user_b : m.user_a;
-    return !blockedSet.has(other);
-  });
-  if (!data.length) return { matches: [], error: null };
+  const visibleRows = allRows;
+  if (!visibleRows.length) return { matches: [], error: null };
 
-  const otherIds = data.map((m) => (m.user_a === userId ? m.user_b : m.user_a));
-  const profileMap = await loadProfiles(supabase, [...new Set(otherIds)]);
+  const visibleMatchIds = visibleRows.map((m) => m.id);
+  const settingsRes = await supabase
+    .from('match_user_settings')
+    .select('*')
+    .eq('user_id', userId)
+    .in('match_id', visibleMatchIds);
+  const settingsMap: Record<string, MatchUserSettings> = {};
+  for (const row of (settingsRes.data || []) as MatchUserSettings[]) settingsMap[row.match_id] = row;
+
+  const visibleData = visibleRows;
 
   // 并行查 last_read_at 和 最近消息
-  const matchIds = data.map((m) => m.id);
+  const matchIds = visibleData.map((m) => m.id);
   const [readsRes, msgsRes] = await Promise.all([
     supabase.from('match_reads').select('match_id, last_read_at').eq('user_id', userId).in('match_id', matchIds),
     supabase.from('messages').select('match_id, sender_id, body, created_at').in('match_id', matchIds).order('created_at', { ascending: false }),
@@ -162,6 +183,17 @@ export async function loadMyMatches(
     }
   }
 
+  const data = visibleData.filter((m) => {
+    const settings = settingsMap[m.id];
+    if (!settings?.deleted_at) return true;
+    const latest = lastMsgMap[m.id]?.created_at;
+    return latest ? new Date(latest) > new Date(settings.deleted_at) : false;
+  });
+  if (!data.length) return { matches: [], error: null };
+
+  const otherIds = data.map((m) => (m.user_a === userId ? m.user_b : m.user_a));
+  const profileMap = await loadProfiles(supabase, [...new Set(otherIds)]);
+
   const matches: Match[] = data.map((m) => {
     const otherId = m.user_a === userId ? m.user_b : m.user_a;
     const direction: Match['direction'] = m.initiated_by === userId ? 'initiated' : 'received';
@@ -176,6 +208,8 @@ export async function loadMyMatches(
       kind,
       unread: unreadMap[m.id] || 0,
       last_message: lastMsgMap[m.id] || null,
+      user_settings: settingsMap[m.id] || null,
+      is_blocked_by_me: blockedSet.has(otherId),
     };
   });
 
@@ -355,6 +389,49 @@ export async function deleteMatch(
   return { error: error as Error | null };
 }
 
+export async function deleteChatForMe(
+  supabase: SupabaseClient,
+  matchId: string,
+  userId: string,
+): Promise<{ error: Error | null }> {
+  const { error } = await supabase
+    .from('match_user_settings')
+    .upsert(
+      { match_id: matchId, user_id: userId, deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+      { onConflict: 'match_id,user_id' },
+    );
+  return { error: error as Error | null };
+}
+
+export async function loadMatchUserSettings(
+  supabase: SupabaseClient,
+  matchId: string,
+  userId: string,
+): Promise<{ settings: MatchUserSettings | null; error: Error | null }> {
+  const { data, error } = await supabase
+    .from('match_user_settings')
+    .select('*')
+    .eq('match_id', matchId)
+    .eq('user_id', userId)
+    .maybeSingle();
+  return { settings: (data as MatchUserSettings) || null, error: error as Error | null };
+}
+
+export async function updateChatBackgroundPreset(
+  supabase: SupabaseClient,
+  matchId: string,
+  userId: string,
+  preset: string,
+): Promise<{ error: Error | null }> {
+  const { error } = await supabase
+    .from('match_user_settings')
+    .upsert(
+      { match_id: matchId, user_id: userId, background_preset: preset, updated_at: new Date().toISOString() },
+      { onConflict: 'match_id,user_id' },
+    );
+  return { error: error as Error | null };
+}
+
 export async function sendMessage(
   supabase: SupabaseClient,
   matchId: string,
@@ -363,9 +440,13 @@ export async function sendMessage(
 ): Promise<{ error: Error | null }> {
   const t = body.trim();
   if (!t) return { error: new Error('消息不能为空') };
-  const { error } = await supabase
-    .from('messages')
-    .insert({ match_id: matchId, sender_id: senderId, body: t });
+  void senderId;
+  const { error } = await supabase.rpc('rpc_send_message', { p_match_id: matchId, p_body: t });
+  if (!error) return { error: null };
+  const message = error.message || '';
+  if (message.includes('message_blocked')) {
+    return { error: new Error('消息发送失败，对方已拒收。') };
+  }
   return { error: error as Error | null };
 }
 

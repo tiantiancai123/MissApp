@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as FileSystem from 'expo-file-system';
 import { decode } from 'base64-arraybuffer';
+import { loadBlockersOfMe } from './moderationApi';
 import type { Profile } from './profileApi';
 
 export const POST_IMAGES_BUCKET = 'post-images';
@@ -97,9 +98,10 @@ export async function loadEnrichedPosts(
     q = q.eq('visibility', 'public');
   }
 
-  const [postsRes, blocksRes] = await Promise.all([
+  const [postsRes, blocksRes, blockersOfMe] = await Promise.all([
     q,
     supabase.from('user_blocks').select('blocked').eq('blocker', currentUserId),
+    loadBlockersOfMe(supabase, currentUserId),
   ]);
   const { data: postsRaw, error: pe } = postsRes;
   if (pe) return { posts: [], error: pe };
@@ -109,9 +111,10 @@ export async function loadEnrichedPosts(
   const blockedSet = new Set<string>(
     (blocksRes.data || []).map((r: { blocked: string }) => r.blocked),
   );
+  const blockedEitherWay = new Set([...blockedSet, ...blockersOfMe]);
   const posts = mode === 'mine'
     ? postsRaw
-    : postsRaw.filter((p) => !blockedSet.has(p.author_id));
+    : postsRaw.filter((p) => !blockedEitherWay.has(p.author_id));
   if (!posts.length) return { posts: [], error: null };
 
   const postIds = posts.map((p) => p.id);

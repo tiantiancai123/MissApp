@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { loadProfiles, type Profile } from './profileApi';
 
 /**
  * 内容审核 / 反滥用 客户端 API。
@@ -39,6 +40,21 @@ export async function blockUser(
   return { error: error as Error | null };
 }
 
+export async function isUserBlocked(
+  supabase: SupabaseClient,
+  blockerId: string,
+  blockedId: string,
+): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('user_blocks')
+    .select('blocked')
+    .eq('blocker', blockerId)
+    .eq('blocked', blockedId)
+    .maybeSingle();
+  if (error) return false;
+  return !!data;
+}
+
 /** 解除屏蔽 */
 export async function unblockUser(
   supabase: SupabaseClient,
@@ -53,6 +69,12 @@ export async function unblockUser(
   return { error: error as Error | null };
 }
 
+export type BlockedUser = {
+  blocked: string;
+  created_at: string;
+  profile: Profile | null;
+};
+
 /** 我屏蔽了谁（用于客户端过滤匹配/评论/动态） */
 export async function loadMyBlockedSet(
   supabase: SupabaseClient,
@@ -66,16 +88,34 @@ export async function loadMyBlockedSet(
   return new Set((data || []).map((r: { blocked: string }) => r.blocked));
 }
 
+export async function loadBlockedUsers(
+  supabase: SupabaseClient,
+  myUserId: string,
+): Promise<{ users: BlockedUser[]; error: Error | null }> {
+  const { data, error } = await supabase
+    .from('user_blocks')
+    .select('blocked, created_at')
+    .eq('blocker', myUserId)
+    .order('created_at', { ascending: false });
+  if (error) return { users: [], error: error as Error };
+
+  const rows = (data || []) as Array<{ blocked: string; created_at: string }>;
+  const profileMap = await loadProfiles(supabase, rows.map((r) => r.blocked));
+  return {
+    users: rows.map((r) => ({ blocked: r.blocked, created_at: r.created_at, profile: profileMap[r.blocked] || null })),
+    error: null,
+  };
+}
+
 /** 谁屏蔽了我（拉到的可见性受 RLS 限制——只能读自己作为 blocker 的行；这里通过 RPC 反查） */
 export async function loadBlockersOfMe(
   supabase: SupabaseClient,
   myUserId: string,
 ): Promise<Set<string>> {
-  // 注意：默认 RLS 让普通用户读不到 blocked == 自己 的行。
-  // 这里需要管理员侧暴露一个安全的 RPC 才能查；MVP 先返回空集合，
-  // 等后续业务真有需要（"对方屏蔽了我，我也别给他发消息"）再补 RPC。
-  void supabase; void myUserId;
-  return new Set();
+  void myUserId;
+  const { data, error } = await supabase.rpc('rpc_blockers_of_me');
+  if (error) return new Set();
+  return new Set(((data || []) as Array<{ blocker: string }>).map((r) => r.blocker));
 }
 
 /** 提交一条举报。reason 长度由 DB CHECK 约束（1–500），客户端再做一次防御 */

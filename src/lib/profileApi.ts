@@ -7,12 +7,13 @@ export type Profile = {
   user_name: string | null;
   avatar_url: string | null;
   bio: string | null;
+  ip_location: string | null;
   visibility: 'public' | 'hidden';
   created_at: string;
 };
 
 /** 列表/卡片里自带的资料快照，用于个人主页秒开抬头区 */
-export type ProfileHeroPrefetch = Partial<Pick<Profile, 'user_name' | 'avatar_url' | 'bio' | 'visibility'>>;
+export type ProfileHeroPrefetch = Partial<Pick<Profile, 'user_name' | 'avatar_url' | 'bio' | 'ip_location' | 'visibility'>>;
 
 /** 快照 → 占位 Profile（id 必填；服务端 loadProfile 回来后再覆盖） */
 export function profileFromHeroPrefetch(userId: string, hero: ProfileHeroPrefetch | null | undefined): Profile | null {
@@ -22,6 +23,7 @@ export function profileFromHeroPrefetch(userId: string, hero: ProfileHeroPrefetc
     user_name: hero.user_name ?? null,
     avatar_url: hero.avatar_url ?? null,
     bio: hero.bio ?? null,
+    ip_location: hero.ip_location ?? null,
     visibility: hero.visibility ?? 'public',
     created_at: '',
   };
@@ -56,7 +58,7 @@ export async function loadProfiles(
 export async function updateProfile(
   supabase: SupabaseClient,
   userId: string,
-  patch: Partial<Pick<Profile, 'user_name' | 'avatar_url' | 'bio' | 'visibility'>>,
+  patch: Partial<Pick<Profile, 'user_name' | 'avatar_url' | 'bio' | 'ip_location' | 'visibility'>>,
 ): Promise<{ error: Error | null }> {
   const { error } = await supabase
     .from('profiles')

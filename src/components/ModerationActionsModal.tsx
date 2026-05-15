@@ -8,27 +8,27 @@ import { C } from '../lib/theme';
 
 type Props = {
   visible: boolean;
-  /** 当前登录用户 id（举报人 / 屏蔽发起方） */
+  /** 当前登录用户 id（举报人 / 拉黑发起方） */
   currentUserId: string;
-  /** 被操作的对方用户 id（屏蔽时使用；举报 message/post/comment 时也作为辅助信息） */
+  /** 被操作的对方用户 id（拉黑时使用；举报 message/post/comment 时也作为辅助信息） */
   targetUserId: string;
-  /** 被举报对象的类型与 id；屏蔽时只用 targetUserId，target_type 也填 'user'。 */
+  /** 被举报对象的类型与 id；拉黑时只用 targetUserId，target_type 也填 'user'。 */
   reportTarget: { type: ReportTargetType; id: string };
   /** 弹窗顶部展示的对方名字（用户体验） */
   targetName?: string | null;
   onClose: () => void;
-  /** 屏蔽成功后由调用方决定刷新列表 / 关闭聊天等 */
+  /** 拉黑成功后由调用方决定刷新列表 / 关闭聊天等 */
   onBlocked?: () => void;
   /** 举报成功后回调（一般只关 modal） */
   onReported?: () => void;
 };
 
 /**
- * 「举报 / 屏蔽」三件套 Modal。
- * 第一屏：举报 / 屏蔽 / 取消
+ * 「举报 / 拉黑」三件套 Modal。
+ * 第一屏：举报 / 拉黑 / 取消
  * 第二屏（点举报）：原因输入 → 提交
  *
- * 应用商店常见自审项（Apple 1.2 / 国内安卓）：UGC App 必须提供应用内举报与屏蔽入口。
+ * 应用商店常见自审项（Apple 1.2 / 国内安卓）：UGC App 必须提供应用内举报与拉黑入口。
  */
 export function ModerationActionsModal({
   visible, currentUserId, targetUserId, reportTarget, targetName,
@@ -44,17 +44,17 @@ export function ModerationActionsModal({
   async function handleBlock() {
     const name = targetName || '这位用户';
     const proceed = () => {
-      Alert.alert('屏蔽 ' + name + '？', '屏蔽后你不会再看到 TA 的动态、消息和资料。可在设置里随时取消。', [
+      Alert.alert('拉黑 ' + name + '？', '拉黑后你不会再看到 TA 的动态、消息和资料。可在设置里随时取消。', [
         { text: '取消', style: 'cancel' },
         {
-          text: '屏蔽',
+          text: '拉黑',
           style: 'destructive',
           onPress: async () => {
             setBusy(true);
             const { error } = await blockUser(supabase, currentUserId, targetUserId);
             setBusy(false);
             if (error) {
-              Alert.alert('屏蔽失败', error.message || '请稍后重试');
+              Alert.alert('拉黑失败', error.message || '请稍后重试');
               return;
             }
             handleClose();
@@ -102,7 +102,7 @@ export function ModerationActionsModal({
                   disabled={busy}
                   style={({ pressed }) => [styles.actionBtn, pressed && styles.pressed, busy && styles.disabled]}
                 >
-                  {busy ? <ActivityIndicator color={C.primary} /> : <Text style={styles.actionBtnText}>🚫 屏蔽 TA</Text>}
+                  {busy ? <ActivityIndicator color={C.primary} /> : <Text style={styles.actionBtnText}>🚫 拉黑 TA</Text>}
                 </Pressable>
                 <Pressable
                   onPress={handleClose}

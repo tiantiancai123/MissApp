@@ -16,6 +16,7 @@ export const initialNavigationState: AppNavigationState = {
   todayRouteOrigin: 'hub',
   planDetailOrigin: 'savedPlans',
   footprintsProfileView: null,
+  footprintsOpenCompose: false,
   savedPlans: [],
   activePlanId: null,
   activePlan: null,
@@ -31,6 +32,8 @@ export type NavigationAction =
   | { type: 'setTodayRouteOrigin'; origin: TodayRouteOrigin }
   | { type: 'setPlanDetailOrigin'; origin: PlanDetailOrigin }
   | { type: 'setFootprintsProfileView'; view: FootprintsProfileView }
+  | { type: 'openFootprintsCompose' }
+  | { type: 'consumeFootprintsCompose' }
   | { type: 'setSavedPlans'; plans: SavedPlan[] }
   | { type: 'setActivePlanId'; id: string | null }
   | { type: 'setActivePlan'; plan: SavedPlan | null }
@@ -68,6 +71,10 @@ export function navigationReducer(
       return { ...state, planDetailOrigin: action.origin };
     case 'setFootprintsProfileView':
       return { ...state, footprintsProfileView: action.view };
+    case 'openFootprintsCompose':
+      return { ...state, authedScreen: 'footprints', footprintsProfileView: null, footprintsOpenCompose: true };
+    case 'consumeFootprintsCompose':
+      return { ...state, footprintsOpenCompose: false };
     case 'setSavedPlans':
       return { ...state, savedPlans: action.plans };
     case 'setActivePlanId':

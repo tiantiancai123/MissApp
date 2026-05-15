@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, FlatList, InteractionManager, KeyboardAvoidingView, Modal, Platform,
+  ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Modal, Platform,
   Pressable, ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import {
   loadMessages, loadOneMessageWithSender, sendMessage, markMatchRead, loadMatchTimeline,
-  deleteMatch, sendCompanionInvite, parseCompanionInvite,
+  deleteMatch, deleteChatForMe, loadMatchUserSettings, updateChatBackgroundPreset, sendCompanionInvite, parseCompanionInvite,
   searchProfilesByName, getOrCreateMatchWith,
   acceptFriendRequest, declineFriendRequest,
   type Match, type Message,
@@ -16,18 +16,27 @@ import { getStaleMatchesCache, prewarmMatches, prewarmChatMessages } from '../li
 import { getMessagesCacheEntry, setMessagesCache } from '../lib/messagesCache';
 import type { Profile, ProfileHeroPrefetch } from '../lib/profileApi';
 
+function isChatBackgroundPreset(value: string | null | undefined): value is ChatBackgroundPreset {
+  return !!value && Object.prototype.hasOwnProperty.call(CHAT_BACKGROUND_PRESETS, value);
+}
+
 function matchProfileToHero(p: Profile | null | undefined): ProfileHeroPrefetch | undefined {
   if (!p) return undefined;
   return {
     user_name: p.user_name,
     avatar_url: p.avatar_url,
     bio: p.bio,
+    ip_location: p.ip_location,
     visibility: p.visibility,
   };
 }
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
 import { UserProfileScreen } from './UserProfileScreen';
 import { ModerationActionsModal } from '../components/ModerationActionsModal';
+import { ChatActionsModal } from '../components/ChatActionsModal';
+import { ChatHistoryModal } from '../components/ChatHistoryModal';
+import { ChatBackgroundModal, CHAT_BACKGROUND_PRESETS, type ChatBackgroundPreset } from '../components/ChatBackgroundModal';
+import { blockUser, isUserBlocked, unblockUser } from '../lib/moderationApi';
 import { C } from '../lib/theme';
 
 type Props = {
@@ -85,8 +94,12 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   const [sending, setSending] = useState(false);
   const [viewingProfileId, setViewingProfileId] = useState<string | null>(null);
   const [viewingProfileHero, setViewingProfileHero] = useState<ProfileHeroPrefetch | null>(null);
-  /** 聊天右上角「⋯」打开的举报/屏蔽 modal */
+  const [chatActionsOpen, setChatActionsOpen] = useState(false);
   const [chatModerationOpen, setChatModerationOpen] = useState(false);
+  const [chatHistoryOpen, setChatHistoryOpen] = useState(false);
+  const [chatBackgroundOpen, setChatBackgroundOpen] = useState(false);
+  const [activeChatBlocked, setActiveChatBlocked] = useState(false);
+  const [chatBackgroundPreset, setChatBackgroundPreset] = useState<ChatBackgroundPreset>('default');
 
   const openUserProfile = (targetId: string, hero?: ProfileHeroPrefetch | null) => {
     setViewingProfileId(targetId);
@@ -135,17 +148,16 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   }, [matches, onUnreadChange]);
 
   useEffect(() => {
-    // 把重查询延后到页面过渡结束后，减少“切到我的伯乐时卡顿一拍”。
-    const task = InteractionManager.runAfterInteractions(() => {
-      loadMatches().then(async (list) => {
-        setLoading(false);
-        if (initialMatchId) {
-          const target = list.find((m) => m.id === initialMatchId);
-          if (target) await openChat(target);
-        }
-      });
+    let cancelled = false;
+    loadMatches().then(async (list) => {
+      if (cancelled) return;
+      setLoading(false);
+      if (initialMatchId) {
+        const target = list.find((m) => m.id === initialMatchId);
+        if (target) await openChat(target);
+      }
     });
-    return () => task.cancel();
+    return () => { cancelled = true; };
   }, [loadMatches, initialMatchId]);
 
   async function openChat(match: Match) {
@@ -161,6 +173,14 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
       return;
     }
     setActiveMatch(match);
+    const preset = match.user_settings?.background_preset;
+    setChatBackgroundPreset(isChatBackgroundPreset(preset) ? preset : 'default');
+    loadMatchUserSettings(supabase, match.id, userId).then(({ settings }) => {
+      const nextPreset = settings?.background_preset;
+      setChatBackgroundPreset(isChatBackgroundPreset(nextPreset) ? nextPreset : 'default');
+    });
+    setActiveChatBlocked(!!match.is_blocked_by_me);
+    isUserBlocked(supabase, userId, match.other_user_id).then(setActiveChatBlocked);
 
     // ---- 1. 先吃内存缓存（含新鲜度信息）
     const cacheEntry = getMessagesCacheEntry(match.id);
@@ -240,8 +260,49 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     setMessages([]);
     setTimeline([]);
     setShowTimeline(false);
+    setActiveChatBlocked(false);
     // 回到列表时重新加载（刷新未读数）
     loadMatches();
+  }
+
+  async function setChatBlocked(nextBlocked: boolean) {
+    if (!activeMatch) return;
+    setActiveChatBlocked(nextBlocked);
+    const action = nextBlocked
+      ? blockUser(supabase, userId, activeMatch.other_user_id)
+      : unblockUser(supabase, userId, activeMatch.other_user_id);
+    const { error } = await action;
+    if (error) {
+      setActiveChatBlocked(!nextBlocked);
+      Alert.alert(nextBlocked ? '拉黑失败' : '取消拉黑失败', error.message);
+      return;
+    }
+    setMatches((prev) => prev.map((m) => m.id === activeMatch.id ? { ...m, is_blocked_by_me: nextBlocked } : m));
+  }
+
+  function onDeleteChatFromMenu(match: Match) {
+    const name = match.other_profile?.user_name || '这位用户';
+    setChatActionsOpen(false);
+    Alert.alert(
+      '删除聊天？',
+      `只会从你的列表中删除与 ${name} 的聊天，对方不会受影响。对方之后发来新消息时会话会重新出现。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '删除',
+          style: 'destructive',
+          onPress: async () => {
+            setMatches((prev) => prev.filter((m) => m.id !== match.id));
+            closeChat();
+            const { error } = await deleteChatForMe(supabase, match.id, userId);
+            if (error) {
+              Alert.alert('删除失败', error.message);
+              await loadMatches();
+            }
+          },
+        },
+      ],
+    );
   }
 
   function onDeleteMatch(match: Match) {
@@ -285,6 +346,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
       sender_avatar: null,
       body,
       created_at: new Date().toISOString(),
+      localStatus: 'sending',
     };
     setMessages((prev) => {
       const next = [...prev, optimistic];
@@ -294,19 +356,16 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     setInput('');
     setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 50);
 
-    // ---- 2. 后台真发；失败回滚占位、把内容还给输入框
     setSending(true);
     const { error } = await sendMessage(supabase, matchId, userId, body);
     setSending(false);
 
     if (error) {
       setMessages((prev) => {
-        const next = prev.filter((m) => m.id !== localId);
+        const next = prev.map((m) => m.id === localId ? { ...m, localStatus: 'failed' as const, localError: error.message || '发送失败' } : m);
         setMessagesCache(matchId, next);
         return next;
       });
-      setInput(body);
-      Alert.alert('发送失败', error.message || '请稍后重试');
       return;
     }
 
@@ -486,7 +545,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
       <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined} keyboardVerticalOffset={Platform.OS === 'ios' ? 8 : 0}>
         <View style={styles.topBar}>
           <Pressable onPress={closeChat} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
-            <Text style={styles.backText}>‹ 返回</Text>
+            <Text style={styles.backText}>{'<'}</Text>
           </Pressable>
           <Pressable
             onPress={() => openUserProfile(activeMatch.other_user_id, matchProfileToHero(other))}
@@ -509,7 +568,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
               <Text style={styles.headerActionText}>{showTimeline ? '收起' : '共同足迹'}</Text>
             </Pressable>
             <Pressable
-              onPress={() => setChatModerationOpen(true)}
+              onPress={() => setChatActionsOpen(true)}
               hitSlop={10}
               accessibilityLabel="举报或屏蔽该用户"
               style={({ pressed }) => [pressed && styles.pressed, styles.chatHeaderMore]}
@@ -519,6 +578,36 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
           </View>
         </View>
 
+        <ChatActionsModal
+          visible={chatActionsOpen}
+          targetName={other?.user_name || '该用户'}
+          onClose={() => setChatActionsOpen(false)}
+          onOpenHistory={() => { setChatActionsOpen(false); setChatHistoryOpen(true); }}
+          onOpenBackground={() => { setChatActionsOpen(false); setChatBackgroundOpen(true); }}
+          onOpenReport={() => { setChatActionsOpen(false); setChatModerationOpen(true); }}
+          blocked={activeChatBlocked}
+          onBlockedChange={setChatBlocked}
+          onDeleteChat={() => onDeleteChatFromMenu(activeMatch)}
+        />
+        <ChatHistoryModal
+          visible={chatHistoryOpen}
+          messages={messages}
+          onClose={() => setChatHistoryOpen(false)}
+        />
+        <ChatBackgroundModal
+          visible={chatBackgroundOpen}
+          value={chatBackgroundPreset}
+          onClose={() => setChatBackgroundOpen(false)}
+          onSelect={(preset) => {
+            setChatBackgroundPreset(preset);
+            setChatBackgroundOpen(false);
+            if (activeMatch) {
+              updateChatBackgroundPreset(supabase, activeMatch.id, userId, preset).then(({ error }) => {
+                if (error) Alert.alert('保存失败', error.message);
+              });
+            }
+          }}
+        />
         <ModerationActionsModal
           visible={chatModerationOpen}
           currentUserId={userId}
@@ -527,13 +616,9 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
           reportTarget={{ type: 'user', id: activeMatch.other_user_id }}
           onClose={() => setChatModerationOpen(false)}
           onBlocked={() => {
-            // 屏蔽后：删除这条匹配（聊天 + 历史一并清掉），回到列表
             setChatModerationOpen(false);
-            (async () => {
-              await deleteMatch(supabase, activeMatch.id).catch(() => {});
-              closeChat();
-              await loadMatches();
-            })();
+            closeChat();
+            loadMatches().catch(() => {});
           }}
         />
 
@@ -558,11 +643,12 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
         )}
 
         {msgLoading ? (
-          <View style={styles.center}><ActivityIndicator color={C.primary} /></View>
+          <View style={[styles.center, { backgroundColor: CHAT_BACKGROUND_PRESETS[chatBackgroundPreset] }]}><ActivityIndicator color={C.primary} /></View>
         ) : (
           <FlatList
             ref={flatRef}
             data={messages}
+            style={{ backgroundColor: CHAT_BACKGROUND_PRESETS[chatBackgroundPreset] }}
             keyExtractor={(m) => m.id}
             contentContainerStyle={styles.msgList}
             removeClippedSubviews
@@ -628,10 +714,14 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
                         )}
                       </View>
                       <Text style={styles.bubbleTime}>
-                        {new Date(item.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
+                        {item.localStatus === 'failed' ? item.localError || '发送失败' : new Date(item.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
                       </Text>
                     </View>
-                    {isMine && avatar}
+                    {isMine && (
+                      <Pressable onPress={() => openUserProfile(userId, null)} hitSlop={6}>
+                        {avatar}
+                      </Pressable>
+                    )}
                   </View>
                 );
               }
@@ -647,14 +737,21 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
                     >{avatar}</Pressable>
                   )}
                   <View style={[styles.bubbleWrap, isMine && styles.bubbleWrapMine]}>
-                    <View style={[styles.bubble, isMine && styles.bubbleMine]}>
-                      <Text style={[styles.bubbleText, isMine && styles.bubbleTextMine]}>{item.body}</Text>
+                    <View style={styles.mineBubbleLine}>
+                      {isMine && item.localStatus === 'failed' ? <Text style={styles.sendFailedMark}>!</Text> : null}
+                      <View style={[styles.bubble, isMine && styles.bubbleMine, item.localStatus === 'failed' && styles.bubbleFailed]}>
+                        <Text style={[styles.bubbleText, isMine && styles.bubbleTextMine]}>{item.body}</Text>
+                      </View>
                     </View>
                     <Text style={styles.bubbleTime}>
                       {new Date(item.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
                     </Text>
                   </View>
-                  {isMine && avatar}
+                  {isMine && (
+                      <Pressable onPress={() => openUserProfile(userId, null)} hitSlop={6}>
+                        {avatar}
+                      </Pressable>
+                    )}
                 </View>
               );
             }}
@@ -813,7 +910,9 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
               </View>
             )}
           </View>
-          {item.last_message ? (
+          {item.is_blocked_by_me ? (
+            <Text style={styles.matchSub} numberOfLines={1}>已拉黑 · 对方不能给你发消息</Text>
+          ) : item.last_message ? (
             <Text style={styles.matchSub} numberOfLines={1}>
               {item.last_message.sender_id === userId ? '你：' : ''}{item.last_message.body}
             </Text>
@@ -965,7 +1064,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     <View style={styles.root}>
       <View style={styles.topBar}>
         <Pressable onPress={onBack} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
-          <Text style={styles.backText}>‹ 返回</Text>
+          <Text style={styles.backText}>{'<'}</Text>
         </Pressable>
         <Text style={styles.title}>{mode === 'todayMatch' ? '今日匹配' : '我的伯乐'}</Text>
         {mode === 'full' ? (
@@ -1318,6 +1417,9 @@ const styles = StyleSheet.create({
   bubbleWrapMine: { alignItems: 'flex-end' },
   bubble: { backgroundColor: C.card, borderRadius: 16, borderBottomLeftRadius: 4, paddingHorizontal: 14, paddingVertical: 10, borderWidth: 1, borderColor: C.border },
   bubbleMine: { backgroundColor: C.primary, borderColor: C.primary, borderBottomLeftRadius: 16, borderBottomRightRadius: 4 },
+  bubbleFailed: { opacity: 0.75 },
+  mineBubbleLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  sendFailedMark: { width: 20, height: 20, borderRadius: 10, backgroundColor: C.danger, color: '#fff', textAlign: 'center', fontWeight: '900', lineHeight: 20 },
   bubbleText: { fontSize: 15, color: C.text, lineHeight: 22 },
   bubbleTextMine: { color: '#fff' },
   bubbleTime: { fontSize: 11, color: C.muted, marginTop: 4, marginHorizontal: 4 },

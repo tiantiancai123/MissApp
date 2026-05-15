@@ -1,16 +1,20 @@
-import React, { type ReactNode, useCallback } from 'react';
+import React, { type ReactNode, useCallback, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Platform,
+  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
+  Text,
   View,
 } from 'react-native';
 import { HubScreen } from '../screens/HubScreen';
+import { MyScreen } from '../screens/MyScreen';
 import { DayPlanScreen } from '../screens/DayPlanScreen';
 import { AuthForm } from '../components/AuthForm';
 import { SettingsModal } from '../components/SettingsModal';
+import { BlockedUsersModal } from '../components/BlockedUsersModal';
 import { DebugLogModal } from '../components/DebugLogModal';
 import { C, CARD_BLOOM_BORDER, CARD_BLOOM_BG } from '../lib/theme';
 import { AppNavigationProvider, useAppNavigation } from '../navigation/AppNavigationContext';
@@ -37,6 +41,7 @@ function AppContentInner() {
   } = useAppNavigation();
 
   const form = useAuthForm();
+  const [blockedUsersOpen, setBlockedUsersOpen] = useState(false);
   const { authUserId, userEmail, isAuthed } = useAuthSession();
   const hubHydrated = useHubHydration(authUserId);
 
@@ -74,6 +79,9 @@ function AppContentInner() {
       totalUnread={nav.totalUnread}
       onTotalUnreadChange={reportHubTotalUnread}
       onOpenSettings={() => dispatch({ type: 'setSettingsOpen', open: true })}
+      onOpenMy={() => navigateTo('my')}
+      onOpenHome={() => navigateTo('hub')}
+      onOpenEditProfile={() => navigateTo('editProfile')}
       onOpenDayPlan={() => navigateTo('dayPlan')}
       onOpenFootprints={() => navigateTo('footprints')}
       onOpenMatches={() => openMatches('full')}
@@ -92,7 +100,20 @@ function AppContentInner() {
         <FullscreenRoutes authUserId={authUserId} />
       ) : (
         <>
-          <MainShell cardBloom={isAuthed}>
+          <MainShell
+            cardBloom={isAuthed}
+            tabBar={isAuthed ? (
+              <MainTabBar
+                activeScreen={nav.authedScreen}
+                totalUnread={nav.totalUnread}
+                onOpenTravel={() => navigateTo('hub')}
+                onOpenFootprints={() => navigateTo('footprints')}
+                onPublish={() => dispatch({ type: 'openFootprintsCompose' })}
+                onOpenMatches={() => openMatches('full')}
+                onOpenMy={() => navigateTo('my')}
+              />
+            ) : null}
+          >
             {!isAuthed ? (
               <AuthForm
                 mode={form.mode}
@@ -132,9 +153,18 @@ function AppContentInner() {
             onClose={() => dispatch({ type: 'setSettingsOpen', open: false })}
             onEditProfile={() => navigateTo('editProfile')}
             onOpenDebug={() => dispatch({ type: 'setDebugOpen', open: true })}
+            onOpenBlockedUsers={() => setBlockedUsersOpen(true)}
             onLogout={handleLogout}
             onDeleteAccount={handleDeleteAccount}
           />
+
+          {authUserId ? (
+            <BlockedUsersModal
+              visible={blockedUsersOpen}
+              userId={authUserId}
+              onClose={() => setBlockedUsersOpen(false)}
+            />
+          ) : null}
 
           <DebugLogModal
             visible={nav.debugOpen}
@@ -149,23 +179,68 @@ function AppContentInner() {
 type MainShellProps = {
   cardBloom: boolean;
   children: ReactNode;
+  tabBar?: ReactNode;
 };
 
-function MainShell({ cardBloom, children }: MainShellProps) {
+function MainShell({ cardBloom, children, tabBar }: MainShellProps) {
   return (
     <KeyboardAvoidingView
       style={styles.flex}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       keyboardVerticalOffset={Platform.OS === 'ios' ? 8 : 0}
     >
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-      >
-        <View style={[styles.card, cardBloom && styles.cardBloom]}>{children}</View>
-      </ScrollView>
+      <View style={styles.shellContent}>
+        <View style={[styles.card, cardBloom && styles.cardBloom]}>
+          <ScrollView
+            contentContainerStyle={styles.cardScrollContent}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            {children}
+          </ScrollView>
+          {tabBar}
+        </View>
+      </View>
     </KeyboardAvoidingView>
+  );
+}
+
+type MainTabBarProps = {
+  activeScreen: AuthedScreen;
+  totalUnread: number;
+  onOpenTravel: () => void;
+  onOpenFootprints: () => void;
+  onPublish: () => void;
+  onOpenMatches: () => void;
+  onOpenMy: () => void;
+};
+
+function MainTabBar({ activeScreen, totalUnread, onOpenTravel, onOpenFootprints, onPublish, onOpenMatches, onOpenMy }: MainTabBarProps) {
+  return (
+    <View style={styles.mainTabBar}>
+      <TabItem label="出游" active={activeScreen === 'hub' || activeScreen === 'dayPlan'} onPress={onOpenTravel} />
+      <TabItem label="足迹圈" active={activeScreen === 'footprints'} onPress={onOpenFootprints} />
+      <Pressable onPress={onPublish} style={({ pressed }) => [styles.publishTab, pressed && styles.pressed]}>
+        <Text style={styles.publishTabText}>发布</Text>
+      </Pressable>
+      <TabItem label="伯乐" active={activeScreen === 'matches'} badge={totalUnread} onPress={onOpenMatches} />
+      <TabItem label="我的" active={activeScreen === 'my'} onPress={onOpenMy} />
+    </View>
+  );
+}
+
+function TabItem({ label, active, badge, onPress }: { label: string; active: boolean; badge?: number; onPress: () => void }) {
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => [styles.tabItem, pressed && styles.pressed]}>
+      <View>
+        <Text style={[styles.tabItemText, active && styles.tabItemTextActive]}>{label}</Text>
+        {!!badge && badge > 0 ? (
+          <View style={styles.tabBadge}>
+            <Text style={styles.tabBadgeText}>{badge > 99 ? '99+' : badge}</Text>
+          </View>
+        ) : null}
+      </View>
+    </Pressable>
   );
 }
 
@@ -177,6 +252,9 @@ type AuthedHomeContentProps = {
   totalUnread: number;
   onTotalUnreadChange: (n: number) => void;
   onOpenSettings: () => void;
+  onOpenMy: () => void;
+  onOpenHome: () => void;
+  onOpenEditProfile: () => void;
   onOpenDayPlan: () => void;
   onOpenFootprints: () => void;
   onOpenMatches: () => void;
@@ -196,6 +274,9 @@ function AuthedHomeContent({
   totalUnread,
   onTotalUnreadChange,
   onOpenSettings,
+  onOpenMy,
+  onOpenHome,
+  onOpenEditProfile,
   onOpenDayPlan,
   onOpenFootprints,
   onOpenMatches,
@@ -214,6 +295,7 @@ function AuthedHomeContent({
         totalUnread={totalUnread}
         onTotalUnreadChange={onTotalUnreadChange}
         onOpenSettings={onOpenSettings}
+        onOpenMy={onOpenMy}
         onOpenDayPlan={onOpenDayPlan}
         onOpenFootprints={onOpenFootprints}
         onOpenMatches={onOpenMatches}
@@ -223,6 +305,26 @@ function AuthedHomeContent({
         onOpenPlanDetail={onOpenPlanDetail}
       />
     ) : null;
+  }
+
+  if (authedScreen === 'footprints' || authedScreen === 'matches') {
+    return <FullscreenRoutes authUserId={authUserId} />;
+  }
+
+  if (authedScreen === 'my') {
+    return (
+      <MyScreen
+        userId={authUserId}
+        userEmail={userEmail}
+        totalUnread={totalUnread}
+        onOpenFootprints={onOpenFootprints}
+        onOpenMatches={onOpenMatches}
+        onOpenSavedPlans={onOpenSavedPlans}
+        onOpenSettings={onOpenSettings}
+        onOpenEditProfile={onOpenEditProfile}
+        onOpenOwnProfile={onOpenEditProfile}
+      />
+    );
   }
 
   return <DayPlanScreen userId={authUserId} onBack={onBackFromDayPlan} onPlanSaved={onPlanSaved} />;
@@ -245,20 +347,27 @@ const styles = StyleSheet.create({
   flex: {
     flex: 1,
   },
-  scrollContent: {
-    flexGrow: 1,
+  shellContent: {
+    flex: 1,
     paddingHorizontal: 22,
     paddingTop: 16,
-    paddingBottom: 32,
+    paddingBottom: 24,
     justifyContent: 'center',
   },
+  cardScrollContent: {
+    flexGrow: 1,
+    paddingHorizontal: 24,
+    paddingTop: 24,
+    paddingBottom: 18,
+  },
   card: {
+    flex: 1,
     backgroundColor: C.card,
     borderRadius: 20,
-    padding: 24,
     maxWidth: 420,
     width: '100%',
     alignSelf: 'center',
+    overflow: 'hidden',
     ...Platform.select({
       ios: {
         shadowColor: '#BE185D',
@@ -275,4 +384,22 @@ const styles = StyleSheet.create({
     borderColor: CARD_BLOOM_BORDER,
     backgroundColor: CARD_BLOOM_BG,
   },
+  mainTabBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 24,
+    paddingTop: 12,
+    paddingBottom: Platform.OS === 'ios' ? 18 : 12,
+    borderTopWidth: 1,
+    borderTopColor: C.border,
+  },
+  tabItem: { flex: 1, alignItems: 'center', paddingVertical: 8 },
+  tabItemText: { fontSize: 12, fontWeight: '800', color: C.muted },
+  tabItemTextActive: { color: C.primary },
+  tabBadge: { position: 'absolute', right: -18, top: -10, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 5, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' },
+  tabBadgeText: { color: '#fff', fontSize: 10, fontWeight: '900' },
+  publishTab: { width: 62, height: 62, borderRadius: 31, backgroundColor: '#40D8D2', alignItems: 'center', justifyContent: 'center', marginHorizontal: 4, marginTop: -22 },
+  publishTabText: { color: '#fff', fontSize: 14, fontWeight: '900' },
+  pressed: { opacity: 0.82 },
 });

@@ -23,6 +23,7 @@ type Props = {
   totalUnread: number;
   onTotalUnreadChange: (n: number) => void;
   onOpenSettings: () => void;
+  onOpenMy: () => void;
   onOpenDayPlan: () => void;
   onOpenFootprints: () => void;
   onOpenMatches: () => void;
@@ -44,7 +45,7 @@ type Props = {
 export function HubScreen(props: Props) {
   const {
     userId, userEmail, totalUnread, onTotalUnreadChange,
-    onOpenSettings, onOpenDayPlan, onOpenFootprints,
+    onOpenSettings, onOpenMy, onOpenDayPlan, onOpenFootprints,
     onOpenMatches, onOpenSavedPlans, onOpenTodayRoute, onOpenTodayDone, onOpenPlanDetail,
   } = props;
 
@@ -182,20 +183,9 @@ export function HubScreen(props: Props) {
   return (
     <>
       <View style={styles.headerWrap}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="打开设置"
-          onPress={onOpenSettings}
-          style={({ pressed }) => [styles.settingsBtn, pressed && styles.pressed]}
-        >
-          <Text style={styles.settingsBtnText}>⚙ 设置</Text>
-        </Pressable>
-        <View style={styles.flowerHeader}>
-          <Text style={styles.flowerHeaderText}>🌸 🌸 🌸</Text>
-        </View>
+        <Text style={styles.cardTitle}>出游</Text>
       </View>
-      <Text style={styles.cardTitle}>欢迎回来</Text>
-      <Text style={styles.cardSubtitle}>{userEmail || '已登录'}</Text>
+      <Text style={styles.cardSubtitle}>今日出游计划、路线和灵感都在这里</Text>
 
       {/* === 今日总览 === */}
       <Text style={styles.sectionLabel}>今日总览</Text>
@@ -234,33 +224,20 @@ export function HubScreen(props: Props) {
         </Pressable>
       </View>
 
-      {/* === 更多入口 === */}
-      <Text style={styles.sectionLabel}>更多</Text>
+      {/* === 出游入口 === */}
+      <Text style={styles.sectionLabel}>出游工具</Text>
       <View style={styles.moreBar}>
         <Pressable
           onPress={onOpenDayPlan}
           style={({ pressed }) => [styles.smBtn, pressed && styles.pressed]}
         >
-          <Text style={styles.smBtnText}>📝 重新生成计划</Text>
+          <Text style={styles.smBtnText}>🧭 重新生成计划</Text>
         </Pressable>
         <Pressable
           onPress={onOpenSavedPlans}
           style={({ pressed }) => [styles.smBtn, pressed && styles.pressed]}
         >
           <Text style={styles.smBtnText}>🗂 我的路线计划</Text>
-        </Pressable>
-        <Pressable
-          onPress={onOpenMatches}
-          style={({ pressed }) => [styles.smBtn, pressed && styles.pressed]}
-        >
-          <View style={styles.smBtnRow}>
-            <Text style={styles.smBtnText}>💖 我的伯乐</Text>
-            {totalUnread > 0 && (
-              <View style={styles.smBtnDot}>
-                <Text style={styles.smBtnDotText}>{totalUnread > 99 ? '99+' : totalUnread}</Text>
-              </View>
-            )}
-          </View>
         </Pressable>
       </View>
 
@@ -283,9 +260,12 @@ const styles = StyleSheet.create({
   headerWrap: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 },
   settingsBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 14, borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg },
   settingsBtnText: { color: C.muted, fontSize: 13, fontWeight: '600' },
+  soulLabel: { color: C.primary, fontSize: 13, fontWeight: '900', letterSpacing: 0.5 },
+  avatarEntry: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', backgroundColor: C.primary },
+  avatarEntryText: { color: '#fff', fontSize: 15, fontWeight: '900' },
   flowerHeader: { flex: 1, alignItems: 'center' },
   flowerHeaderText: { fontSize: 16, color: C.primary, letterSpacing: 4 },
-  cardTitle: { fontSize: 24, fontWeight: '800', color: C.text, marginTop: 8 },
+  cardTitle: { fontSize: 30, fontWeight: '900', color: C.text, marginTop: 2 },
   cardSubtitle: { fontSize: 13, color: C.muted, marginTop: 4, marginBottom: 16 },
   sectionLabel: { fontSize: 13, fontWeight: '700', color: C.muted, marginBottom: 10, marginTop: 4 },
   overviewWrap: { gap: 12, marginBottom: 22 },

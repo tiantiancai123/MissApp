@@ -20,6 +20,7 @@ export function EditProfileScreen({ userId, onBack, onSaved }: Props) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [userName, setUserName] = useState('');
   const [bio, setBio] = useState('');
+  const [ipLocation, setIpLocation] = useState('');
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [hidden, setHidden] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -33,6 +34,7 @@ export function EditProfileScreen({ userId, onBack, onSaved }: Props) {
         setProfile(p);
         setUserName(p.user_name || '');
         setBio(p.bio || '');
+        setIpLocation(p.ip_location || '');
         setAvatarUrl(p.avatar_url);
         setHidden(p.visibility === 'hidden');
       }
@@ -66,12 +68,21 @@ export function EditProfileScreen({ userId, onBack, onSaved }: Props) {
 
   async function onSave() {
     setSaving(true);
-    const { error } = await updateProfile(supabase, userId, {
+    let { error } = await updateProfile(supabase, userId, {
       user_name: userName.trim() || null,
       bio: bio.trim() || null,
       avatar_url: avatarUrl,
       visibility: hidden ? 'hidden' : 'public',
     });
+    if (error?.message?.includes('ip_location')) {
+      const fallback = await updateProfile(supabase, userId, {
+        user_name: userName.trim() || null,
+        bio: bio.trim() || null,
+        avatar_url: avatarUrl,
+        visibility: hidden ? 'hidden' : 'public',
+      });
+      error = fallback.error;
+    }
     setSaving(false);
     if (error) { Alert.alert('保存失败', error.message); return; }
     Alert.alert('已保存 🌸', '资料更新成功', [
@@ -85,7 +96,7 @@ export function EditProfileScreen({ userId, onBack, onSaved }: Props) {
     <View style={styles.root}>
       <View style={styles.topBar}>
         <Pressable onPress={onBack} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
-          <Text style={styles.backText}>‹ 返回</Text>
+          <Text style={styles.backText}>{'<'}</Text>
         </Pressable>
         <Text style={styles.title}>编辑资料</Text>
         <View style={{ width: 50 }} />
@@ -139,6 +150,12 @@ export function EditProfileScreen({ userId, onBack, onSaved }: Props) {
           <Text style={styles.counter}>{bio.length}/120</Text>
         </View>
 
+        <View style={styles.infoField}>
+          <Text style={styles.label}>IP属地</Text>
+          <Text style={styles.infoValue}>{ipLocation || '暂未设置'}</Text>
+          <Text style={styles.switchHint}>IP属地由系统根据登录网络自动识别，不支持手动修改。</Text>
+        </View>
+
         {/* 隐身模式 */}
         <View style={styles.switchRow}>
           <View style={{ flex: 1 }}>
@@ -182,6 +199,8 @@ const styles = StyleSheet.create({
   label: { fontSize: 13, fontWeight: '700', color: C.text, marginBottom: 8 },
   input: { backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border, borderRadius: 12, paddingHorizontal: 14, paddingVertical: Platform.OS === 'ios' ? 12 : 10, fontSize: 15, color: C.text },
   counter: { alignSelf: 'flex-end', fontSize: 11, color: C.muted, marginTop: 4 },
+  infoField: { backgroundColor: C.card, borderWidth: 1, borderColor: C.border, borderRadius: 12, padding: 14, marginBottom: 16 },
+  infoValue: { fontSize: 15, color: C.primary, fontWeight: '800', marginBottom: 4 },
   switchRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.card, borderWidth: 1, borderColor: C.border, borderRadius: 12, padding: 14, marginTop: 4 },
   switchHint: { fontSize: 12, color: C.muted, marginTop: 4, lineHeight: 18 },
   saveBtn: { marginTop: 24, backgroundColor: C.primary, borderRadius: 14, paddingVertical: 14, alignItems: 'center' },

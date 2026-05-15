@@ -1,4 +1,5 @@
 import React, { useCallback } from 'react';
+import { GestureBackView } from '../components/GestureBackView';
 import { FootprintsScreen } from '../components/FootprintsScreen';
 import { PlanDetailScreen } from '../screens/PlanDetailScreen';
 import { TodayRouteScreen } from '../screens/TodayRouteScreen';
@@ -32,12 +33,14 @@ export function FullscreenRoutes({ authUserId }: Props) {
     todayRouteOrigin,
     planDetailOrigin,
     footprintsProfileView,
+    footprintsOpenCompose,
     savedPlans,
     activePlanId,
     activePlan,
   } = nav;
 
   const go = (screen: AuthedScreen) => navigateTo(screen);
+  const backToHub = () => go('hub');
 
   const reportMatchesUnread = useCallback(
     (n: number) => {
@@ -48,28 +51,43 @@ export function FullscreenRoutes({ authUserId }: Props) {
 
   if (authedScreen === 'footprints') {
     return footprintsProfileView ? (
+      <GestureBackView onBack={() => dispatch({ type: 'setFootprintsProfileView', view: null })}>
       <UserProfileScreen
         userId={footprintsProfileView.id}
         currentUserId={authUserId}
         initialHero={footprintsProfileView.hero}
         onBack={() => dispatch({ type: 'setFootprintsProfileView', view: null })}
       />
+      </GestureBackView>
     ) : (
+      <GestureBackView onBack={() => {
+        dispatch({ type: 'setFootprintsProfileView', view: null });
+        go('hub');
+      }}>
       <FootprintsScreen
         userId={authUserId}
         onBack={() => {
           dispatch({ type: 'setFootprintsProfileView', view: null });
           go('hub');
         }}
+        openCompose={footprintsOpenCompose}
+        onComposeOpened={() => dispatch({ type: 'consumeFootprintsCompose' })}
         onOpenUserProfile={(id, hero) =>
           dispatch({ type: 'setFootprintsProfileView', view: { id, hero } })
         }
       />
+      </GestureBackView>
     );
   }
 
   if (authedScreen === 'matches') {
     return (
+      <GestureBackView onBack={() => {
+        dispatch({ type: 'setPendingChatMatchId', id: null });
+        const back = getMatchesBackScreen(matchesMode, todayRouteOrigin);
+        dispatch({ type: 'setMatchesMode', mode: 'full' });
+        go(back);
+      }}>
       <MatchesScreen
         userId={authUserId}
         initialMatchId={pendingChatMatchId}
@@ -82,6 +100,7 @@ export function FullscreenRoutes({ authUserId }: Props) {
         }}
         onUnreadChange={reportMatchesUnread}
       />
+      </GestureBackView>
     );
   }
 
@@ -144,5 +163,5 @@ export function FullscreenRoutes({ authUserId }: Props) {
 }
 
 export function isFullscreenAuthedRoute(screen: AuthedScreen): boolean {
-  return screen !== 'hub' && screen !== 'dayPlan';
+  return screen !== 'hub' && screen !== 'my' && screen !== 'dayPlan' && screen !== 'footprints' && screen !== 'matches';
 }

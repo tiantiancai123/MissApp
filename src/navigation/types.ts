@@ -4,6 +4,7 @@ import type { SavedPlan } from '../lib/plansApi';
 /** 已登录用户的主导航屏（不含 footprints 内的 UserProfile 子层，那层用独立 state 表达） */
 export type AuthedScreen =
   | 'hub'
+  | 'my'
   | 'dayPlan'
   | 'footprints'
   | 'savedPlans'
@@ -29,6 +30,7 @@ export type AppNavigationState = {
   todayRouteOrigin: TodayRouteOrigin;
   planDetailOrigin: PlanDetailOrigin;
   footprintsProfileView: FootprintsProfileView;
+  footprintsOpenCompose: boolean;
   savedPlans: SavedPlan[];
   activePlanId: string | null;
   activePlan: SavedPlan | null;
