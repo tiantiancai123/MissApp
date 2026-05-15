@@ -14,16 +14,13 @@ export function useHubHydration(authUserId: string | null): boolean {
       setHubHydrated(false);
       return;
     }
-    let cancelled = false;
-    (async () => {
-      await hydrateHubCacheFromStorage(authUserId).catch(() => {});
-      if (!cancelled) setHubHydrated(true);
-      prewarmHub(authUserId).catch(() => {});
-      prewarmMatches(authUserId).catch(() => {});
-      setupKeepAlive();
-    })();
+    setHubHydrated(true);
+    hydrateHubCacheFromStorage(authUserId)
+      .then(() => prewarmHub(authUserId))
+      .catch(() => {});
+    prewarmMatches(authUserId).catch(() => {});
+    setupKeepAlive();
     return () => {
-      cancelled = true;
       teardownKeepAlive();
     };
   }, [authUserId]);

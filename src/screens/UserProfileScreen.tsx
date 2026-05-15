@@ -5,19 +5,23 @@ import { supabase } from '../lib/supabase';
 import { loadProfile, profileFromHeroPrefetch, type Profile, type ProfileHeroPrefetch } from '../lib/profileApi';
 import { loadEnrichedPosts, type EnrichedPost } from '../lib/footprintsApi';
 import { ModerationActionsModal } from '../components/ModerationActionsModal';
+import { isUserBlocked, loadBlockersOfMe } from '../lib/moderationApi';
 import { C } from '../lib/theme';
 
 type Props = {
   userId: string;
   currentUserId?: string;
   onBack: () => void;
+  onEditProfile?: () => void;
+  onPublishFootprint?: () => void;
+  onSendMessage?: () => void;
   /** Feed 等处点进来的资料快照 → 抬头区瞬时渲染，再等下方 Tab 数据 */
   initialHero?: ProfileHeroPrefetch | null;
 };
 
 type RecentPlace = { place_name: string; checked_at: string };
 
-export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }: Props) {
+export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile, onPublishFootprint, onSendMessage, initialHero }: Props) {
   const [profile, setProfile] = useState<Profile | null>(() => profileFromHeroPrefetch(userId, initialHero));
   const [places, setPlaces] = useState<RecentPlace[]>([]);
   const [posts, setPosts] = useState<EnrichedPost[]>([]);
@@ -25,7 +29,9 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
 
   const [tab, setTab] = useState<'places' | 'posts'>('places');
   const [moderationOpen, setModerationOpen] = useState(false);
+  const [blockedByRelation, setBlockedByRelation] = useState(false);
 
+  const isSelf = !!currentUserId && currentUserId === userId;
   const showModerationEntry = !!currentUserId && currentUserId !== userId;
 
   useEffect(() => {
@@ -34,6 +40,26 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
       (async () => {
         setExtrasLoading(true);
         try {
+          const viewerId = currentUserId || userId;
+          if (currentUserId && currentUserId !== userId) {
+            const [iBlockedThem, blockers] = await Promise.all([
+              isUserBlocked(supabase, currentUserId, userId),
+              loadBlockersOfMe(supabase, currentUserId),
+            ]);
+            if (!alive) return;
+            const blocked = iBlockedThem || blockers.has(userId);
+            setBlockedByRelation(blocked);
+            if (blocked) {
+              const { profile: p } = await loadProfile(supabase, userId);
+              if (!alive) return;
+              setProfile(p);
+              setPlaces([]);
+              setPosts([]);
+              return;
+            }
+          } else {
+            setBlockedByRelation(false);
+          }
           const sevenDaysAgo = new Date();
           sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
@@ -47,7 +73,7 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
               .gte('checked_at', sevenDaysAgo.toISOString())
               .order('checked_at', { ascending: false })
               .limit(20),
-            loadEnrichedPosts(supabase, currentUserId || userId, 'user', userId),
+            loadEnrichedPosts(supabase, viewerId, 'user', userId),
           ]);
           if (!alive) return;
 
@@ -63,28 +89,10 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
   }, [userId, currentUserId]);
 
   const hidden = profile?.visibility === 'hidden';
+  const contentHidden = hidden || blockedByRelation;
 
   return (
     <View style={styles.root}>
-      <View style={styles.topBar}>
-        <Pressable onPress={onBack} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
-          <Text style={styles.backText}>‹ 返回</Text>
-        </Pressable>
-        <Text style={styles.title}>个人主页</Text>
-        {showModerationEntry ? (
-          <Pressable
-            onPress={() => setModerationOpen(true)}
-            hitSlop={10}
-            accessibilityLabel="举报或屏蔽该用户"
-            style={({ pressed }) => [pressed && styles.pressed, { width: 50, alignItems: 'flex-end' }]}
-          >
-            <Text style={styles.moreBtnText}>⋯</Text>
-          </Pressable>
-        ) : (
-          <View style={{ width: 50 }} />
-        )}
-      </View>
-
       {showModerationEntry && currentUserId ? (
         <ModerationActionsModal
           visible={moderationOpen}
@@ -97,7 +105,28 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
         />
       ) : null}
 
-      <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 40 }}>
+      <ScrollView contentContainerStyle={styles.scrollContent}>
+        <View style={styles.cover}>
+          <View style={styles.topBar}>
+            <Pressable onPress={onBack} hitSlop={8} style={({ pressed }) => [styles.navBtn, pressed && styles.pressed]}>
+              <Text style={styles.backText}>{'<'}</Text>
+            </Pressable>
+            <Text style={styles.title}>个人主页</Text>
+            {showModerationEntry ? (
+              <Pressable
+                onPress={() => setModerationOpen(true)}
+                hitSlop={10}
+                accessibilityLabel="举报或拉黑该用户"
+                style={({ pressed }) => [styles.navBtn, styles.navBtnRight, pressed && styles.pressed]}
+              >
+                <Text style={styles.moreBtnText}>...</Text>
+              </Pressable>
+            ) : (
+              <View style={styles.navBtn} />
+            )}
+          </View>
+        </View>
+
         <View style={styles.hero}>
           {profile?.avatar_url ? (
             <Image source={{ uri: profile.avatar_url }} style={styles.avatarImg} />
@@ -109,21 +138,39 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
             </View>
           )}
           <Text style={styles.name}>{profile?.user_name || '用户'}</Text>
-          {profile?.bio ? <Text style={styles.bio}>{profile.bio}</Text> : <Text style={styles.bioMuted}>这个人还没写签名～</Text>}
+          {profile?.bio ? <Text style={styles.bio}>{profile.bio}</Text> : <Text style={styles.bioMuted}>{isSelf ? '写一句签名，让朋友更了解你～' : '这个人还没写签名～'}</Text>}
+          <View style={styles.profileMetaRow}>
+            <Text style={styles.profileMetaChip}>IP属地：{profile?.ip_location || '暂未设置'}</Text>
+            {hidden ? <Text style={styles.profileMetaChip}>隐身模式</Text> : null}
+          </View>
+          {isSelf ? (
+            <View style={styles.heroActionRow}>
+              <Pressable onPress={onEditProfile} disabled={!onEditProfile} style={({ pressed }) => [styles.heroActionBtn, pressed && styles.pressed, !onEditProfile && { opacity: 0.5 }]}>
+                <Text style={styles.heroActionText}>编辑资料</Text>
+              </Pressable>
+              <Pressable onPress={onPublishFootprint} disabled={!onPublishFootprint} style={({ pressed }) => [styles.heroActionBtnPrimary, pressed && styles.pressed, !onPublishFootprint && { opacity: 0.5 }]}>
+                <Text style={styles.heroActionTextPrimary}>发布足迹</Text>
+              </Pressable>
+            </View>
+          ) : onSendMessage ? (
+            <Pressable onPress={onSendMessage} style={({ pressed }) => [styles.messageBtn, pressed && styles.pressed]}>
+              <Text style={styles.messageBtnText}>发消息</Text>
+            </Pressable>
+          ) : null}
         </View>
 
-        {hidden ? (
+        {contentHidden ? (
           <View style={styles.emptyBox}>
-            <Text style={styles.emptyText}>对方处于隐身模式，主页内容不可见 🙈</Text>
+            <Text style={styles.emptyText}>{blockedByRelation ? '你们当前无法查看彼此主页内容' : '对方处于隐身模式，主页内容不可见 🙈'}</Text>
           </View>
         ) : (
           <>
             <View style={styles.tabBar}>
-              <Pressable onPress={() => setTab('places')} style={[styles.tab, tab === 'places' && styles.tabActive]}>
-                <Text style={[styles.tabText, tab === 'places' && styles.tabTextActive]}>去过的地方 ({places.length})</Text>
-              </Pressable>
               <Pressable onPress={() => setTab('posts')} style={[styles.tab, tab === 'posts' && styles.tabActive]}>
-                <Text style={[styles.tabText, tab === 'posts' && styles.tabTextActive]}>朋友圈 ({posts.length})</Text>
+                <Text style={[styles.tabText, tab === 'posts' && styles.tabTextActive]}>瞬间 {posts.length}</Text>
+              </Pressable>
+              <Pressable onPress={() => setTab('places')} style={[styles.tab, tab === 'places' && styles.tabActive]}>
+                <Text style={[styles.tabText, tab === 'places' && styles.tabTextActive]}>共同足迹 {places.length}</Text>
               </Pressable>
             </View>
 
@@ -135,7 +182,7 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
             ) : tab === 'places' ? (
               places.length === 0 ? (
                 <View style={styles.emptyBox}>
-                  <Text style={styles.emptyText}>对方最近还没有打卡记录</Text>
+                  <Text style={styles.emptyText}>{isSelf ? '你最近还没有打卡记录' : '对方最近还没有打卡记录'}</Text>
                 </View>
               ) : (
                 places.map((p, i) => (
@@ -153,7 +200,7 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
             ) : (
               posts.length === 0 ? (
                 <View style={styles.emptyBox}>
-                  <Text style={styles.emptyText}>对方还没有发过朋友圈</Text>
+                  <Text style={styles.emptyText}>{isSelf ? '你还没有发布足迹' : '对方还没有发过朋友圈'}</Text>
                 </View>
               ) : (
                 posts.map((p) => (
@@ -185,18 +232,31 @@ export function UserProfileScreen({ userId, currentUserId, onBack, initialHero }
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: C.bg },
+  root: { flex: 1, backgroundColor: '#F3F4F6' },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
-  topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 16 },
-  backText: { fontSize: 16, fontWeight: '600', color: C.primary },
-  title: { fontSize: 18, fontWeight: '700', color: C.text },
-  hero: { alignItems: 'center', marginBottom: 20 },
-  avatarImg: { width: 96, height: 96, borderRadius: 48, backgroundColor: '#F3E8FF', marginBottom: 12 },
-  avatarPlaceholder: { width: 96, height: 96, borderRadius: 48, backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center', marginBottom: 12 },
+  cover: { height: 132, backgroundColor: '#42C7D2', borderBottomLeftRadius: 22, borderBottomRightRadius: 22, marginBottom: 14 },
+  topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingTop: 18 },
+  navBtn: { width: 50, height: 44, justifyContent: 'center' },
+  navBtnRight: { alignItems: 'flex-end' },
+  backText: { fontSize: 24, fontWeight: '900', color: C.primary },
+  title: { fontSize: 18, fontWeight: '900', color: C.text },
+  scrollContent: { paddingHorizontal: 18, paddingBottom: 40, paddingTop: 0 },
+  hero: { alignItems: 'center', marginBottom: 20, backgroundColor: 'rgba(255,255,255,0.94)', borderRadius: 24, borderWidth: 1, borderColor: C.border, padding: 22 },
+  avatarImg: { width: 104, height: 104, borderRadius: 52, backgroundColor: '#F3E8FF', marginBottom: 12, borderWidth: 4, borderColor: '#fff' },
+  avatarPlaceholder: { width: 104, height: 104, borderRadius: 52, backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center', marginBottom: 12, borderWidth: 4, borderColor: '#fff' },
   avatarPlaceholderText: { fontSize: 36, color: C.primary, fontWeight: '700' },
-  name: { fontSize: 20, fontWeight: '700', color: C.text },
+  name: { fontSize: 28, fontWeight: '900', color: C.text },
   bio: { marginTop: 8, fontSize: 14, color: C.text, textAlign: 'center', lineHeight: 20, paddingHorizontal: 20 },
   bioMuted: { marginTop: 8, fontSize: 13, color: C.muted, fontStyle: 'italic' },
+  profileMetaRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 12 },
+  profileMetaChip: { overflow: 'hidden', borderRadius: 12, backgroundColor: '#FFF0F6', paddingHorizontal: 10, paddingVertical: 5, color: C.primary, fontSize: 12, fontWeight: '700' },
+  heroActionRow: { flexDirection: 'row', gap: 10, marginTop: 16 },
+  heroActionBtn: { borderRadius: 14, borderWidth: 1, borderColor: C.border, backgroundColor: C.card, paddingHorizontal: 18, paddingVertical: 10 },
+  heroActionText: { color: C.text, fontSize: 13, fontWeight: '800' },
+  heroActionBtnPrimary: { borderRadius: 14, backgroundColor: C.primary, paddingHorizontal: 18, paddingVertical: 10 },
+  heroActionTextPrimary: { color: '#fff', fontSize: 13, fontWeight: '800' },
+  messageBtn: { marginTop: 16, borderRadius: 14, backgroundColor: C.primary, paddingHorizontal: 28, paddingVertical: 10 },
+  messageBtnText: { color: '#fff', fontSize: 14, fontWeight: '800' },
 
   tabBar: { flexDirection: 'row', marginBottom: 12, backgroundColor: C.inputBg, borderRadius: 12, padding: 4 },
   tab: { flex: 1, paddingVertical: 10, alignItems: 'center', borderRadius: 9 },
@@ -221,6 +281,6 @@ const styles = StyleSheet.create({
 
   emptyBox: { padding: 20, alignItems: 'center', backgroundColor: C.card, borderRadius: 12, borderWidth: 1, borderColor: C.border },
   emptyText: { fontSize: 13, color: C.muted },
-  moreBtnText: { fontSize: 22, color: C.muted, fontWeight: '700', lineHeight: 22 },
+  moreBtnText: { fontSize: 18, color: C.muted, fontWeight: '900', lineHeight: 18 },
   pressed: { opacity: 0.85 },
 });

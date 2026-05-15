@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
-  InteractionManager,
   Modal,
   Platform,
   Pressable,
@@ -28,6 +27,7 @@ import {
 } from '../lib/footprintsApi';
 import type { ProfileHeroPrefetch } from '../lib/profileApi';
 import { ModerationActionsModal } from './ModerationActionsModal';
+import { getFootprintsCache, getStaleFootprintsCache, setFootprintsCache } from '../lib/footprintsCache';
 import { C } from '../lib/theme';
 
 type Props = {
@@ -35,6 +35,8 @@ type Props = {
   onBack: () => void;
   /** 点击他人/自己头像昵称 → 打开个人主页（自带 hero 快照秒显抬头区） */
   onOpenUserProfile?: (targetUserId: string, hero: ProfileHeroPrefetch) => void;
+  openCompose?: boolean;
+  onComposeOpened?: () => void;
 };
 
 function confirmAction(title: string, message: string, onConfirm: () => void) {
@@ -59,11 +61,12 @@ function formatTime(iso: string): string {
   }
 }
 
-export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
+export function FootprintsScreen({ userId, onBack, onOpenUserProfile, openCompose = false, onComposeOpened }: Props) {
   const [tab, setTab] = useState<'feed' | 'mine'>('feed');
-  const [posts, setPosts] = useState<EnrichedPost[]>([]);
+  const cachedAtMount = getStaleFootprintsCache(userId, tab);
+  const [posts, setPosts] = useState<EnrichedPost[]>(cachedAtMount ?? []);
   const [refreshing, setRefreshing] = useState(false);
-  const [firstLoading, setFirstLoading] = useState(true);
+  const [firstLoading, setFirstLoading] = useState(!cachedAtMount);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeBody, setComposeBody] = useState('');
   const [composeUris, setComposeUris] = useState<string[]>([]);
@@ -80,26 +83,38 @@ export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
       setPosts([]);
     } else {
       setPosts(list);
+      setFootprintsCache(userId, tab, list);
     }
   }, [userId, tab]);
 
   useEffect(() => {
+    if (!openCompose) return;
+    setComposeOpen(true);
+    onComposeOpened?.();
+  }, [openCompose, onComposeOpened]);
+
+  useEffect(() => {
     let alive = true;
-    const task = InteractionManager.runAfterInteractions(() => {
-      (async () => {
-        setRefreshing(true);
-        await load();
-        if (alive) {
-          setFirstLoading(false);
-          setRefreshing(false);
-        }
-      })();
-    });
+    const cached = getFootprintsCache(userId, tab) ?? getStaleFootprintsCache(userId, tab);
+    if (cached) {
+      setPosts(cached);
+      setFirstLoading(false);
+    } else {
+      setPosts([]);
+      setFirstLoading(true);
+    }
+    (async () => {
+      setRefreshing(!cached);
+      await load();
+      if (alive) {
+        setFirstLoading(false);
+        setRefreshing(false);
+      }
+    })();
     return () => {
       alive = false;
-      task.cancel();
     };
-  }, [load]);
+  }, [load, userId, tab]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -335,29 +350,15 @@ export function FootprintsScreen({ userId, onBack, onOpenUserProfile }: Props) {
     <View style={styles.root}>
       <View style={styles.topBar}>
         <Pressable onPress={onBack} style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}>
-          <Text style={styles.backText}>‹ 返回</Text>
+          <Text style={styles.backText}>{'<'}</Text>
         </Pressable>
-        <Text style={styles.topTitle}>足迹</Text>
+        <Text style={styles.topTitle}>足迹圈</Text>
         <Pressable onPress={() => setComposeOpen(true)} style={({ pressed }) => [styles.composeFab, pressed && styles.pressed]}>
           <Text style={styles.composeFabText}>发布</Text>
         </Pressable>
       </View>
 
-      <View style={styles.segment}>
-        <Pressable
-          onPress={() => setTab('feed')}
-          style={[styles.segItem, tab === 'feed' && styles.segItemOn]}
-        >
-          <Text style={[styles.segText, tab === 'feed' && styles.segTextOn]}>动态</Text>
-        </Pressable>
-        <Pressable
-          onPress={() => setTab('mine')}
-          style={[styles.segItem, tab === 'mine' && styles.segItemOn]}
-        >
-          <Text style={[styles.segText, tab === 'mine' && styles.segTextOn]}>我的主页</Text>
-        </Pressable>
-      </View>
-      <Text style={styles.hint}>登录用户均可浏览与互动（方案 A：全站可见）</Text>
+      <Text style={styles.hint}>全站可见 · 记录大家去过的地方</Text>
 
       {moderationTarget ? (
         <ModerationActionsModal
