@@ -1,8 +1,14 @@
+import { weekendCompanions } from "../lib/weekendCompanions";
+import { warmChatPage, warmRecentChats } from "../lib/warmChatPage";
+import { useChatFeed } from "../lib/useChatFeed";
+import { clearChatPageCache } from "../lib/chatPageCache";
+import { DateTimeField } from "../weekend/DateTimeField";
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Modal, Platform,
-  Pressable, ScrollView, StyleSheet, Text, TextInput, View,
-} from 'react-native';
+  Pressable, ScrollView, StyleSheet, TextInput, View,
+} from "react-native";
+import { Text } from "../components/Paper";
 import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import {
@@ -31,9 +37,11 @@ function matchProfileToHero(p: Profile | null | undefined): ProfileHeroPrefetch 
   };
 }
 import { loadTodayPlan, type SavedPlan } from '../lib/plansApi';
+import { getLocalDay } from '../lib/localDay';
 import { UserProfileScreen } from './UserProfileScreen';
 import { ModerationActionsModal } from '../components/ModerationActionsModal';
 import { ChatActionsModal } from '../components/ChatActionsModal';
+import { GestureBackView } from '../components/GestureBackView';
 import { ChatHistoryModal } from '../components/ChatHistoryModal';
 import { ChatBackgroundModal, CHAT_BACKGROUND_PRESETS, type ChatBackgroundPreset } from '../components/ChatBackgroundModal';
 import { blockUser, isUserBlocked, unblockUser } from '../lib/moderationApi';
@@ -48,7 +56,7 @@ type Props = {
   onUnreadChange?: (total: number) => void;
   /**
    * 入口模式：
-   *   - 'full'        从首页"💖 我的伯乐"按钮进入：完整 UI，含「心动匹配」+「通讯录」主 Tab
+   *   - 'full'        从消息页进入：周末同伴与好友通讯录
    *   - 'todayMatch'  从今日打卡完成弹窗 / 今日总结进入：只显示**今天**自动匹配到的所有人，
    *                   合并 received / initiated 为一份列表，无主 Tab、无通讯录、无子 Tab。
    *                   "今日匹配"模式下"+ 加好友"按钮也隐藏（避免引导跳出当前心流）。
@@ -68,26 +76,28 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   const [loading, setLoading] = useState(!cachedAtMount);
   /**
    * 主 Tab：
-   *   - 'romance'  心动匹配（仅自动匹配产生的，分 received/initiated 子 tab）
-   *   - 'contacts' 通讯录（朋友 / 匹配到的人 / 被匹配到的人 三段分组，可折叠）
+   *   - 'companions' 同路的人（两个发现方向合并）
+   *   - 'contacts' 好友通讯录（好友申请、朋友）
    */
-  const [mainTab, setMainTab] = useState<'romance' | 'contacts'>('romance');
-  const [tab, setTab] = useState<'received' | 'initiated'>('received');
+  const [mainTab, setMainTab] = useState<'companions' | 'contacts'>('companions');
   /**
    * 通讯录里每个分组的展开/折叠状态。
    *   - "好友请求" requests 默认 **展开**（用户进来一眼能看到等他处理的事）
    *   - 其它分组默认 **折叠**，点标题展开（按需求 #3）
    */
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
-    requests: true, outgoing: false, friends: false, received: false, initiated: false,
+    requests: true, friends: true,
   });
   const toggleGroup = (k: string) => setOpenGroups((s) => ({ ...s, [k]: !s[k] }));
   /** 接受/拒绝好友请求时被点的那条 match 的 id（用于禁用按钮 + spinner）*/
   const [actingRequestId, setActingRequestId] = useState<string | null>(null);
 
   const [activeMatch, setActiveMatch] = useState<Match | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [msgLoading, setMsgLoading] = useState(false);
+  const chatFeed = useChatFeed("friend", activeMatch?.id || null, userId);
+  const { messages, loading: msgLoading } = chatFeed;
+  const activeId = useRef<string | null>(null);
+  activeId.current = activeMatch?.id || null;
+  useEffect(() => () => { activeId.current = null; }, []);
   const [timeline, setTimeline] = useState<TimelineRow[]>([]);
   const [showTimeline, setShowTimeline] = useState(false);
   const [input, setInput] = useState('');
@@ -110,7 +120,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     setViewingProfileHero(null);
   };
   const flatRef = useRef<FlatList>(null);
-  const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const followLatest = useRef(true);
 
   // ===== 「➕ 加好友」Modal 状态 =====
   const [addFriendOpen, setAddFriendOpen] = useState(false);
@@ -128,15 +138,16 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   const [inviteNote, setInviteNote] = useState('');
   const [inviteCoords, setInviteCoords] = useState<{ lat: number; lng: number; planLocationId?: string | null } | null>(null);
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalDay();
 
-  const loadMatches = useCallback(async () => {
-    const fresh = await prewarmMatches(userId, { force: true });
+  const loadMatches = useCallback(async (force = true) => {
+    const fresh = await prewarmMatches(userId, { force });
     const list = fresh?.matches ?? [];
     setMatches(list);
+    void warmRecentChats(supabase, userId, list);
     // 下拉刷新后列表变化（新对话/消息顺序变），重新预取 Top5 聊天记录；
     // prewarmChatMessages 内部会跳过已缓存的 matchId，只补缺口，不重复拉。
-    prewarmChatMessages(list).catch(() => {});
+
     return list;
   }, [userId]);
 
@@ -149,7 +160,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
 
   useEffect(() => {
     let cancelled = false;
-    loadMatches().then(async (list) => {
+    loadMatches(false).then(async (list) => {
       if (cancelled) return;
       setLoading(false);
       if (initialMatchId) {
@@ -168,96 +179,33 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
         isMine ? '等待对方同意' : '需要先接受这条好友请求',
         isMine
           ? `已经向 ${match.other_profile?.user_name || 'TA'} 发送了好友请求，等 TA 同意后就可以聊天啦～`
-          : `${match.other_profile?.user_name || 'TA'} 想加你为好友。请先在"通讯录 → 好友请求"里接受。`,
+          : `${match.other_profile?.user_name || 'TA'} 想加你为好友。请先在“好友通讯录 → 好友申请”里接受。`,
       );
       return;
     }
-    setActiveMatch(match);
+    followLatest.current = true;
+    setInput(''); setTimeline([]); setActiveMatch(match); activeId.current = match.id;
     const preset = match.user_settings?.background_preset;
     setChatBackgroundPreset(isChatBackgroundPreset(preset) ? preset : 'default');
     loadMatchUserSettings(supabase, match.id, userId).then(({ settings }) => {
+      if (activeId.current !== match.id) return;
       const nextPreset = settings?.background_preset;
       setChatBackgroundPreset(isChatBackgroundPreset(nextPreset) ? nextPreset : 'default');
     });
     setActiveChatBlocked(!!match.is_blocked_by_me);
-    isUserBlocked(supabase, userId, match.other_user_id).then(setActiveChatBlocked);
-
-    // ---- 1. 先吃内存缓存（含新鲜度信息）
-    const cacheEntry = getMessagesCacheEntry(match.id);
-    if (cacheEntry) {
-      // 命中：立刻渲染，0ms 出消息列表（预取命中路径，体感同微信）
-      setMessages(cacheEntry.messages);
-      setMsgLoading(false);
-    } else {
-      // 未命中：走正常 loading 流程（首次且预取还没完成的极少路径）
-      setMessages([]);
-      setMsgLoading(true);
-    }
-
-    // ---- 2. 标记已读：本地 unread 立刻清零（乐观更新），网络写入 fire-and-forget
-    setMatches((prev) => prev.map((m) => m.id === match.id ? { ...m, unread: 0 } : m));
-    markMatchRead(supabase, match.id, userId).catch(() => {});
-
-    // ---- 3. 后台拉最新消息：
-    //   - 缓存"新鲜"（30s 内预取的）→ 跳过 reload，省一个 RTT；Realtime 会推增量
-    //   - 缓存"陈旧" / 无缓存 → 后台静默更新一次保持最终一致性
-    if (!cacheEntry || !cacheEntry.fresh) {
-      loadMessages(supabase, match.id).then(({ messages: list }) => {
-        setMessages(list);
-        setMessagesCache(match.id, list);
-        setMsgLoading(false);
-      });
-    }
-    loadMatchTimeline(supabase, match).then(setTimeline);
-
-    // ---- 4. Realtime 增量追加（兼容乐观 UI）：
-    //         - 自己刚发的消息：找到对应的 local- 占位用真实记录原地替换
-    //         - 对方发来的消息：直接 append + mark read
-    const ch = supabase
-      .channel(`match-${match.id}`)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `match_id=eq.${match.id}` },
-        async (payload) => {
-          const newRow = payload.new as { id: string };
-          const msg = await loadOneMessageWithSender(supabase, newRow.id);
-          if (!msg) return;
-          setMessages((prev) => {
-            if (prev.some((m) => m.id === msg.id)) return prev;
-            let next: Message[];
-            if (msg.sender_id === userId) {
-              // 自己的消息：找最早的同 body 占位替换；找不到说明是别端发的，append
-              const idx = prev.findIndex((m) =>
-                m.id.startsWith('local-') && m.sender_id === userId && m.body === msg.body
-              );
-              if (idx >= 0) {
-                next = prev.slice();
-                next[idx] = msg;
-              } else {
-                next = [...prev, msg];
-              }
-            } else {
-              next = [...prev, msg];
-            }
-            setMessagesCache(match.id, next);
-            return next;
-          });
-          if (msg.sender_id !== userId) {
-            // 只在收到对方消息时刷新已读时间；fire-and-forget 不阻塞 UI
-            markMatchRead(supabase, match.id, userId).catch(() => {});
-            setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
-          }
-        },
-      )
-      .subscribe();
-    channelRef.current = ch;
+    isUserBlocked(supabase, userId, match.other_user_id).then(value => { if (activeId.current === match.id) setActiveChatBlocked(value); });
+    setMatches(previous => previous.map(m => m.id === match.id ? { ...m, unread: 0 } : m));
+    void markMatchRead(supabase, match.id, userId);
+    loadMatchTimeline(supabase, match).then(value => { if (activeId.current === match.id) setTimeline(value); });
   }
+  const latestMessageId = messages[messages.length - 1]?.id;
+  useEffect(() => {
+    if (activeMatch && latestMessageId) void markMatchRead(supabase, activeMatch.id, userId);
+  }, [activeMatch?.id, latestMessageId, userId]);
 
   function closeChat() {
-    if (channelRef.current) {
-      channelRef.current.unsubscribe();
-      channelRef.current = null;
-    }
+    activeId.current = null;
     setActiveMatch(null);
-    setMessages([]);
     setTimeline([]);
     setShowTimeline(false);
     setActiveChatBlocked(false);
@@ -293,8 +241,8 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
           style: 'destructive',
           onPress: async () => {
             setMatches((prev) => prev.filter((m) => m.id !== match.id));
-            closeChat();
             const { error } = await deleteChatForMe(supabase, match.id, userId);
+            clearChatPageCache(); closeChat();
             if (error) {
               Alert.alert('删除失败', error.message);
               await loadMatches();
@@ -308,8 +256,8 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   function onDeleteMatch(match: Match) {
     const name = match.other_profile?.user_name || '这位用户';
     Alert.alert(
-      '删除匹配？',
-      `确认删除与 ${name} 的匹配吗？聊天记录也会一起删除。`,
+      '移除这位同伴？',
+      `确认移除与 ${name} 的同伴关系吗？聊天记录也会一起删除。`,
       [
         { text: '取消', style: 'cancel' },
         {
@@ -331,59 +279,17 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   }
 
   async function onSend() {
-    if (!activeMatch || !input.trim()) return;
-    const matchId = activeMatch.id;
-    const body = input.trim();
-
-    // ---- 1. 乐观更新：本地立刻 push 一条带 local- 前缀的占位消息，
-    //         用户按发送的瞬间就看见自己气泡出现，无网络等待。
-    const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const optimistic: Message = {
-      id: localId,
-      match_id: matchId,
-      sender_id: userId,
-      sender_name: '我',
-      sender_avatar: null,
-      body,
-      created_at: new Date().toISOString(),
-      localStatus: 'sending',
-    };
-    setMessages((prev) => {
-      const next = [...prev, optimistic];
-      setMessagesCache(matchId, next);
-      return next;
-    });
-    setInput('');
-    setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 50);
-
-    setSending(true);
-    const { error } = await sendMessage(supabase, matchId, userId, body);
-    setSending(false);
-
-    if (error) {
-      setMessages((prev) => {
-        const next = prev.map((m) => m.id === localId ? { ...m, localStatus: 'failed' as const, localError: error.message || '发送失败' } : m);
-        setMessagesCache(matchId, next);
-        return next;
-      });
-      return;
-    }
-
-    // ---- 3. 成功：Realtime 会推回带真实 uuid 的同一条消息，
-    //         那边的 INSERT handler 会找到 local- 占位替换掉它。
-    //         这里再后台 reload 一遍做最终一致性兜底（Realtime 偶尔丢包不致命）。
-    loadMessages(supabase, matchId).then(({ messages: updated }) => {
-      setMessages(updated);
-      setMessagesCache(matchId, updated);
-    });
+    if (!activeMatch || !input.trim() || activeChatBlocked) return;
+    if (input.trim().length > 2000) { Alert.alert('消息最多2000字'); return; }
+    const body = input.trim(); setInput(''); followLatest.current = true;
+    await chatFeed.send(body);
   }
 
   // ===== 「📅 今日同行」邀请相关 =====
 
   async function openInviteModal() {
     if (!activeMatch) return;
-    const today = new Date().toISOString().slice(0, 10);
-    const { plan } = await loadTodayPlan(supabase, userId, today);
+    const { plan } = await loadTodayPlan(supabase, userId, getLocalDay());
     if (!plan || plan.locations.length === 0) {
       Alert.alert(
         '先准备一份今日计划吧',
@@ -416,11 +322,8 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
       });
       if (error) { Alert.alert('发送失败', error.message); return; }
       setInviteOpen(false);
-      const matchId = activeMatch.id;
-      const { messages: updated } = await loadMessages(supabase, matchId);
-      setMessages(updated);
-      setMessagesCache(matchId, updated);
-      setTimeout(() => flatRef.current?.scrollToEnd({ animated: true }), 100);
+      await chatFeed.refresh();
+      setTimeout(() => { if (followLatest.current) flatRef.current?.scrollToEnd({ animated: true }); }, 100);
     } finally {
       setInviteSending(false);
     }
@@ -521,20 +424,20 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     const reply = `🌷 我也想去「${invite.placeName}」！${invite.time ? `${invite.time} 见～` : ''}`.trim();
     const matchId = activeMatch.id;
     await sendMessage(supabase, matchId, userId, reply);
-    const { messages: updated } = await loadMessages(supabase, matchId);
-    setMessages(updated);
-    setMessagesCache(matchId, updated);
+    await chatFeed.refresh();
   }
 
   // 看对方主页
   if (viewingProfileId) {
     return (
+      <GestureBackView onBack={closeUserProfile}>
       <UserProfileScreen
         userId={viewingProfileId}
         currentUserId={userId}
         initialHero={viewingProfileHero ?? undefined}
         onBack={closeUserProfile}
       />
+      </GestureBackView>
     );
   }
 
@@ -542,9 +445,10 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   if (activeMatch) {
     const other = activeMatch.other_profile;
     return (
+      <GestureBackView onBack={closeChat}>
       <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined} keyboardVerticalOffset={Platform.OS === 'ios' ? 8 : 0}>
         <View style={styles.topBar}>
-          <Pressable onPress={closeChat} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
+          <Pressable accessibilityRole="button" accessibilityLabel="返回周末同伴" onPress={closeChat} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
             <Text style={styles.backText}>{'<'}</Text>
           </Pressable>
           <Pressable
@@ -642,12 +546,15 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
           </View>
         )}
 
-        {msgLoading ? (
+        {!!chatFeed.error && <Pressable onPress={() => { void chatFeed.refresh(); }}><Text style={{ color: C.danger, padding: 12 }}>{chatFeed.error} · 点击重试</Text></Pressable>}
+        {msgLoading && !messages.length ? (
           <View style={[styles.center, { backgroundColor: CHAT_BACKGROUND_PRESETS[chatBackgroundPreset] }]}><ActivityIndicator color={C.primary} /></View>
         ) : (
           <FlatList
             ref={flatRef}
             data={messages}
+            maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+            ListHeaderComponent={chatFeed.hasOlder && messages.length ? <Pressable disabled={chatFeed.olderLoading} onPress={() => { followLatest.current = false; void chatFeed.loadOlder(); }} style={{ padding: 16, alignItems: 'center' }}><Text>{chatFeed.olderLoading ? '正在加载…' : '查看更早消息'}</Text></Pressable> : null}
             style={{ backgroundColor: CHAT_BACKGROUND_PRESETS[chatBackgroundPreset] }}
             keyExtractor={(m) => m.id}
             contentContainerStyle={styles.msgList}
@@ -655,8 +562,14 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
             initialNumToRender={18}
             maxToRenderPerBatch={14}
             windowSize={9}
-            updateCellsBatchingPeriod={16}
-            onContentSizeChange={() => flatRef.current?.scrollToEnd()}
+            updateCellsBatchingPeriod={50}
+            onScroll={({ nativeEvent: { layoutMeasurement, contentOffset, contentSize } }) => {
+              followLatest.current = contentSize.height - layoutMeasurement.height - contentOffset.y < 80;
+            }}
+            scrollEventThrottle={100}
+            onContentSizeChange={() => {
+              if (followLatest.current) flatRef.current?.scrollToEnd({ animated: false });
+            }}
             ListEmptyComponent={
               <View style={styles.emptyChat}>
                 <Text style={styles.emptyChatTitle}>今天你们去过同样的地方 ✨</Text>
@@ -738,13 +651,13 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
                   )}
                   <View style={[styles.bubbleWrap, isMine && styles.bubbleWrapMine]}>
                     <View style={styles.mineBubbleLine}>
-                      {isMine && item.localStatus === 'failed' ? <Text style={styles.sendFailedMark}>!</Text> : null}
+                      {isMine && item.localStatus === 'failed' ? <Pressable accessibilityLabel="重试发送" onPress={() => { void chatFeed.send(item.body, item.id); }}><Text style={styles.sendFailedMark}>重试</Text></Pressable> : null}
                       <View style={[styles.bubble, isMine && styles.bubbleMine, item.localStatus === 'failed' && styles.bubbleFailed]}>
                         <Text style={[styles.bubbleText, isMine && styles.bubbleTextMine]}>{item.body}</Text>
                       </View>
                     </View>
                     <Text style={styles.bubbleTime}>
-                      {new Date(item.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
+                      {item.localStatus === 'sending' ? '发送中…' : new Date(item.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
                     </Text>
                   </View>
                   {isMine && (
@@ -782,7 +695,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
 
         {/* 📅 邀请同行 Modal */}
         <Modal visible={inviteOpen} transparent animationType="slide" onRequestClose={() => !inviteSending && setInviteOpen(false)}>
-          <View style={styles.inviteModalRoot}>
+          <KeyboardAvoidingView style={styles.inviteModalRoot} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
             <Pressable style={StyleSheet.absoluteFill} onPress={() => !inviteSending && setInviteOpen(false)} />
             <View style={styles.inviteModalCard}>
               <Text style={styles.inviteModalTitle}>📅 邀请 TA 一起出现在同一个地方</Text>
@@ -812,15 +725,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
                 })}
               </ScrollView>
 
-              <Text style={styles.inviteFieldLabel}>大概几点？（可选）</Text>
-              <TextInput
-                style={styles.inviteFieldInput}
-                placeholder="例如：15:00"
-                placeholderTextColor={C.muted}
-                value={inviteTime}
-                onChangeText={setInviteTime}
-                maxLength={20}
-              />
+              <DateTimeField kind="time" label="集合时间（可选）" value={inviteTime} onChange={setInviteTime} />
 
               <Text style={styles.inviteFieldLabel}>想说的话（可选）</Text>
               <TextInput
@@ -852,26 +757,22 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
                 </Pressable>
               </View>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </Modal>
       </KeyboardAvoidingView>
+      </GestureBackView>
     );
   }
 
   // ===== 列表数据切片 =====
   // 待审核的好友请求：分两类——别人发给我的（要决定接受/拒绝）和我发出去的（等对方同意）
   const incomingRequests = matches.filter((m) => m.friend_status === 'pending' && m.initiated_by !== userId);
-  const outgoingRequests = matches.filter((m) => m.friend_status === 'pending' && m.initiated_by === userId);
   /** 已生效的朋友（非 pending），才进"朋友"分组 */
   const friendList = matches.filter((m) => m.kind === 'friend' && m.friend_status === null);
-  const receivedList = matches.filter((m) => m.kind === 'received');
-  const initiatedList = matches.filter((m) => m.kind === 'initiated');
-  const friendUnread = friendList.reduce((s, m) => s + m.unread, 0);
-  const receivedUnread = receivedList.reduce((s, m) => s + m.unread, 0);
-  const initiatedUnread = initiatedList.reduce((s, m) => s + m.unread, 0);
-
-  // 心动匹配（仅自动匹配产生的，朋友被排除）当前选中的子 tab 列表
-  const romanceList = tab === 'received' ? receivedList : initiatedList;
+  const companionList = weekendCompanions(matches);
+  const pendingRequests = matches.filter((m) => m.friend_status === 'pending');
+  const friendUnread = friendList.reduce((sum, m) => sum + m.unread, 0);
+  const companionUnread = companionList.reduce((sum, m) => sum + m.unread, 0);
 
   /** 通讯录里点头像 → 看对方主页（足迹），点行其它区域 → 进聊天 */
   function renderMatchRow(item: Match, opts?: { headTapOpensProfile?: boolean }) {
@@ -888,6 +789,9 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
     );
     return (
       <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`和${p?.user_name || "同伴"}聊天`}
+        onPressIn={() => { void warmChatPage(supabase, "friend", item.id, userId).catch(() => {}); }}
         onPress={() => openChat(item)}
         onLongPress={() => onDeleteMatch(item)}
         delayLongPress={350}
@@ -906,7 +810,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
             <Text style={styles.matchName}>{p?.user_name || '用户'}</Text>
             {item.match_date === today && !item.is_friend && (
               <View style={styles.todayBadge}>
-                <Text style={styles.todayBadgeText}>今日</Text>
+                <Text style={styles.todayBadgeText}>今日相遇</Text>
               </View>
             )}
           </View>
@@ -941,7 +845,7 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   }
 
   /**
-   * 通讯录里的一个分组（朋友 / 匹配到的人 / 被匹配到的人）——
+   * 好友通讯录里的一个分组（申请 / 朋友）——
    * 标题可点击折叠 + 标题处展示该组未读总数红点（折叠状态下也能看见）。
    *
    * unreadOverride：某些分组（如"好友请求"）红点不来自 unread 而来自 list.length，
@@ -1061,12 +965,13 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
   }
 
   return (
+    <GestureBackView onBack={onBack} enabled={mode !== 'full'}>
     <View style={styles.root}>
       <View style={styles.topBar}>
-        <Pressable onPress={onBack} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
+        <Pressable accessibilityRole="button" accessibilityLabel="返回消息" onPress={onBack} hitSlop={8} style={({ pressed }) => [pressed && styles.pressed]}>
           <Text style={styles.backText}>{'<'}</Text>
         </Pressable>
-        <Text style={styles.title}>{mode === 'todayMatch' ? '今日匹配' : '我的伯乐'}</Text>
+        <Text style={styles.title}>{mode === 'todayMatch' ? '今日相遇' : '周末同伴'}</Text>
         {mode === 'full' ? (
           <Pressable
             onPress={() => setAddFriendOpen(true)}
@@ -1083,8 +988,8 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
 
       {/* "今日匹配"模式：合并 received + initiated 中今天的，按最近时间倒序 */}
       {mode === 'todayMatch' && (() => {
-        const todayList = matches
-          .filter((m) => m.match_date === today && !m.is_friend)
+        const todayList = companionList
+          .filter((m) => m.match_date === today)
           .sort((a, b) => b.created_at.localeCompare(a.created_at));
         if (loading) {
           return (
@@ -1129,28 +1034,28 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
         );
       })()}
 
-      {/* 主 Tab：心动匹配 / 通讯录（仅 'full' 模式） */}
+      {/* 主 Tab：同路的人 / 通讯录（仅 'full' 模式） */}
       {mode === 'full' && (() => {
-        // 红点分发：- 自动匹配的人发的消息 → 心动匹配 Tab
+        // 红点分发：- 自动匹配的人发的消息 → 同路的人 Tab
         //          - 朋友发的消息 + 收到的好友请求 → 通讯录 Tab
-        const romanceUnread = receivedUnread + initiatedUnread;
+        const totalCompanionUnread = companionUnread;
         const contactsUnread = friendUnread + incomingRequests.length;
         return (
           <View style={styles.mainTabBar}>
-            <Pressable onPress={() => setMainTab('romance')} style={styles.mainTab}>
+            <Pressable accessibilityRole="tab" accessibilityLabel="同路的人" accessibilityState={{ selected: mainTab === 'companions' }} onPress={() => setMainTab('companions')} style={styles.mainTab}>
               <View style={styles.mainTabRow}>
-                <Text style={[styles.mainTabText, mainTab === 'romance' && styles.mainTabTextActive]}>💖 心动匹配</Text>
-                {romanceUnread > 0 && (
+                <Text style={[styles.mainTabText, mainTab === 'companions' && styles.mainTabTextActive]}>同路的人</Text>
+                {totalCompanionUnread > 0 && (
                   <View style={styles.mainTabDot}>
-                    <Text style={styles.mainTabDotText}>{romanceUnread > 99 ? '99+' : romanceUnread}</Text>
+                    <Text style={styles.mainTabDotText}>{totalCompanionUnread > 99 ? '99+' : totalCompanionUnread}</Text>
                   </View>
                 )}
               </View>
-              {mainTab === 'romance' && <View style={styles.mainTabUnderline} />}
+              {mainTab === 'companions' && <View style={styles.mainTabUnderline} />}
             </Pressable>
-            <Pressable onPress={() => setMainTab('contacts')} style={styles.mainTab}>
+            <Pressable accessibilityRole="tab" accessibilityLabel="好友通讯录" accessibilityState={{ selected: mainTab === 'contacts' }} onPress={() => setMainTab('contacts')} style={styles.mainTab}>
               <View style={styles.mainTabRow}>
-                <Text style={[styles.mainTabText, mainTab === 'contacts' && styles.mainTabTextActive]}>📒 通讯录</Text>
+                <Text style={[styles.mainTabText, mainTab === 'contacts' && styles.mainTabTextActive]}>好友通讯录</Text>
                 {contactsUnread > 0 && (
                   <View style={styles.mainTabDot}>
                     <Text style={styles.mainTabDotText}>{contactsUnread > 99 ? '99+' : contactsUnread}</Text>
@@ -1163,19 +1068,9 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
         );
       })()}
 
-      {mode === 'full' && mainTab === 'romance' && (
+      {mode === 'full' && mainTab === 'companions' && (
         <>
-          {/* 心动匹配子 Tab */}
-          <View style={styles.tabBar}>
-            <Pressable onPress={() => setTab('received')} style={[styles.tab, tab === 'received' && styles.tabActive]}>
-              <Text style={[styles.tabText, tab === 'received' && styles.tabTextActive]}>匹配到我的</Text>
-              {receivedUnread > 0 && <View style={styles.tabDot}><Text style={styles.tabDotText}>{receivedUnread}</Text></View>}
-            </Pressable>
-            <Pressable onPress={() => setTab('initiated')} style={[styles.tab, tab === 'initiated' && styles.tabActive]}>
-              <Text style={[styles.tabText, tab === 'initiated' && styles.tabTextActive]}>被我匹配的</Text>
-              {initiatedUnread > 0 && <View style={styles.tabDot}><Text style={styles.tabDotText}>{initiatedUnread}</Text></View>}
-            </Pressable>
-          </View>
+          <Text style={styles.todayHeader}>去过相同的地方，也许可以一起过个周末。</Text>
 
           {loading ? (
             <View style={{ padding: 16, gap: 12 }}>
@@ -1189,21 +1084,19 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
                 </View>
               ))}
             </View>
-          ) : romanceList.length === 0 ? (
+          ) : companionList.length === 0 ? (
             <View style={styles.center}>
               <Text style={{ fontSize: 32, marginBottom: 16 }}>🌸</Text>
               <Text style={styles.emptyTitle}>
-                {tab === 'received' ? '还没有人匹配到你' : '你还没发起过匹配'}
+                还没有遇见同路的人
               </Text>
               <Text style={styles.emptySub}>
-                {tab === 'received'
-                  ? '耐心等等～有人去过你的同款地点时\n这里会出现 TA'
-                  : '完成今日路线打卡后\n点「开始匹配」就会帮你找人'}
+                完成路线打卡后，去过相同地方的同伴会出现在这里。
               </Text>
             </View>
           ) : (
             <FlatList
-              data={romanceList}
+              data={companionList}
               keyExtractor={(m) => m.id}
               contentContainerStyle={{ padding: 16, gap: 12 }}
               removeClippedSubviews
@@ -1232,47 +1125,35 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
         ) : (
           <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 24 }}>
             {/* 顶部统计条：未读分布 */}
-            {(friendUnread + receivedUnread + initiatedUnread) > 0 && (
+            {(friendUnread) > 0 && (
               <View style={styles.contactsStat}>
                 <Text style={styles.contactsStatText}>
-                  📬 共 {friendUnread + receivedUnread + initiatedUnread} 条新消息
+                  📬 共 {friendUnread} 条新消息
                   {friendUnread > 0 ? `  ·  朋友 ${friendUnread}` : ''}
-                  {receivedUnread > 0 ? `  ·  匹配到的人 ${receivedUnread}` : ''}
-                  {initiatedUnread > 0 ? `  ·  被匹配到的人 ${initiatedUnread}` : ''}
                 </Text>
               </View>
             )}
 
-            {/* 收到的好友请求：有数据才显示。红点直接用 list.length（每条都需要处理） */}
-            {incomingRequests.length > 0 && renderContactGroup(
+            {pendingRequests.length > 0 && renderContactGroup(
               'requests',
-              '🛎 好友请求',
-              incomingRequests,
-              '没有待处理的好友请求',
-              renderIncomingRequest,
+              '好友申请',
+              pendingRequests,
+              '没有待处理的好友申请',
+              (m) => m.initiated_by === userId ? renderOutgoingRequest(m) : renderIncomingRequest(m),
               incomingRequests.length,
             )}
-            {outgoingRequests.length > 0 && renderContactGroup(
-              'outgoing',
-              '⏳ 我发出的请求',
-              outgoingRequests,
-              '没有发出的请求',
-              renderOutgoingRequest,
-            )}
-            {renderContactGroup('friends', '🤝 朋友', friendList, '通过右上角"+ 加好友"搜索昵称就能加进来')}
-            {renderContactGroup('received', '💖 匹配到的人', receivedList, '还没有人因为足迹相同而匹配到你')}
-            {renderContactGroup('initiated', '✨ 被匹配到的人', initiatedList, '完成今日路线打卡后点开始匹配，会出现在这里')}
+            {renderContactGroup('friends', '我的好友', friendList, '通过右上角“+ 加好友”认识更多周末同伴')}
           </ScrollView>
         )
       )}
 
       {/* ➕ 加好友 Modal */}
       <Modal visible={addFriendOpen} transparent animationType="slide" onRequestClose={() => setAddFriendOpen(false)}>
-        <View style={styles.inviteModalRoot}>
+        <KeyboardAvoidingView style={styles.inviteModalRoot} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setAddFriendOpen(false)} />
           <View style={styles.inviteModalCard}>
             <Text style={styles.inviteModalTitle}>➕ 添加好友</Text>
-            <Text style={styles.inviteModalSub}>输入对方的昵称（user_name），找到 TA 后直接打招呼</Text>
+            <Text style={styles.inviteModalSub}>输入对方昵称，发送好友申请；同意后就能聊天</Text>
 
             <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
               <TextInput
@@ -1331,29 +1212,30 @@ export function MatchesScreen({ userId, onBack, initialMatchId, onUnreadChange, 
               })}
             </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
+    </GestureBackView>
   );
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: C.bg },
+  root: { flex: 1, backgroundColor: "transparent" },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 32 },
   topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 16, paddingTop: 12 },
   backText: { fontSize: 16, fontWeight: '600', color: C.primary },
-  title: { fontSize: 16, fontWeight: '700', color: C.text },
+  title: { fontSize: 23, fontWeight: '700', color: C.text },
   dateText: { fontSize: 11, color: C.muted, marginTop: 2 },
   headerActionText: { fontSize: 13, color: C.primary, fontWeight: '600' },
   chatHeaderActions: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   chatHeaderMore: { paddingHorizontal: 4 },
   chatHeaderMoreText: { fontSize: 22, color: C.muted, fontWeight: '700', lineHeight: 22 },
   chatHeaderInner: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, marginHorizontal: 12 },
-  chatHeaderAvatar: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#F3E8FF' },
-  chatHeaderAvatarPlaceholder: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center' },
+  chatHeaderAvatar: { width: 36, height: 36, borderRadius: 3, backgroundColor: C.primaryLight },
+  chatHeaderAvatarPlaceholder: { width: 36, height: 36, borderRadius: 3, backgroundColor: C.primaryLight, alignItems: 'center', justifyContent: 'center' },
   chatHeaderAvatarText: { color: C.primary, fontWeight: '700' },
 
-  // 主 Tab（心动匹配 / 通讯录）
+  // 主 Tab（同路的人 / 通讯录）
   mainTabBar: { flexDirection: 'row', justifyContent: 'center', gap: 32, paddingVertical: 8, marginBottom: 4, borderBottomWidth: 1, borderBottomColor: C.border },
   mainTab: { alignItems: 'center', paddingVertical: 6 },
   mainTabRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
@@ -1373,26 +1255,18 @@ const styles = StyleSheet.create({
   groupDot: { minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 5, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center', marginLeft: 4 },
   groupDotText: { color: '#fff', fontSize: 10, fontWeight: '800' },
   groupEmpty: { fontSize: 12, color: C.muted, fontStyle: 'italic', paddingVertical: 12, paddingHorizontal: 4 },
-  contactsStat: { backgroundColor: '#FFF0F6', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, marginBottom: 14, borderWidth: 1, borderColor: C.border },
+  contactsStat: { backgroundColor: C.primaryBg, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, marginBottom: 14, borderWidth: 1, borderColor: C.border },
   contactsStatText: { fontSize: 12, color: C.primary, fontWeight: '600' },
 
   // 好友请求行的接受/拒绝按钮
-  requestAcceptBtn: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 14, backgroundColor: C.primary, minWidth: 56, alignItems: 'center' },
+  requestAcceptBtn: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 3, backgroundColor: C.primary, minWidth: 56, alignItems: 'center' },
   requestAcceptBtnText: { color: '#fff', fontSize: 12, fontWeight: '700' },
-  requestDeclineBtn: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 14, borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg, minWidth: 56, alignItems: 'center' },
+  requestDeclineBtn: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 3, borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg, minWidth: 56, alignItems: 'center' },
   requestDeclineBtnText: { color: C.muted, fontSize: 12, fontWeight: '600' },
 
-  tabBar: { flexDirection: 'row', marginHorizontal: 16, marginBottom: 8, backgroundColor: C.inputBg, borderRadius: 12, padding: 4 },
-  tab: { flex: 1, paddingVertical: 10, alignItems: 'center', borderRadius: 9, flexDirection: 'row', justifyContent: 'center', gap: 6 },
-  tabActive: { backgroundColor: C.card, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.05, shadowRadius: 2, elevation: 1 },
-  tabText: { fontSize: 14, fontWeight: '600', color: C.muted },
-  tabTextActive: { color: C.primary },
-  tabDot: { minWidth: 18, height: 18, borderRadius: 9, backgroundColor: C.primary, paddingHorizontal: 5, alignItems: 'center', justifyContent: 'center' },
-  tabDotText: { color: '#fff', fontSize: 10, fontWeight: '700' },
-
-  matchCard: { backgroundColor: C.card, borderRadius: 16, padding: 14, borderWidth: 1, borderColor: C.border, flexDirection: 'row', alignItems: 'center', gap: 12 },
-  matchAvatar: { width: 46, height: 46, borderRadius: 23, backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center' },
-  matchAvatarImg: { width: 46, height: 46, borderRadius: 23, backgroundColor: '#F3E8FF' },
+  matchCard: { backgroundColor: C.card, borderRadius: 3, padding: 18, borderWidth: 1, borderColor: C.border, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  matchAvatar: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.primaryLight, alignItems: 'center', justifyContent: 'center' },
+  matchAvatarImg: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.primaryLight },
   matchAvatarText: { fontSize: 18, fontWeight: '700', color: C.primary },
   matchName: { fontSize: 16, fontWeight: '700', color: C.text },
   matchSub: { fontSize: 12, color: C.muted, marginTop: 4 },
@@ -1401,37 +1275,37 @@ const styles = StyleSheet.create({
   unreadBadgeText: { color: '#fff', fontSize: 11, fontWeight: '700' },
   deleteBtn: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', marginLeft: 4 },
   deleteBtnText: { fontSize: 18, color: C.muted, fontWeight: '700', lineHeight: 18 },
-  skeletonCard: { backgroundColor: '#FFF5F9' },
-  skeletonAvatar: { width: 46, height: 46, borderRadius: 23, backgroundColor: '#FCE7F3' },
-  skeletonLine: { height: 14, borderRadius: 4, backgroundColor: '#FCE7F3' },
+  skeletonCard: { backgroundColor: C.primaryBg },
+  skeletonAvatar: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.primaryLight },
+  skeletonLine: { height: 14, borderRadius: 4, backgroundColor: C.primaryLight },
   emptyTitle: { fontSize: 18, fontWeight: '700', color: C.text, marginBottom: 8, textAlign: 'center' },
   emptySub: { fontSize: 14, color: C.muted, textAlign: 'center', lineHeight: 22 },
 
   msgList: { padding: 16, paddingBottom: 8 },
   msgRow: { flexDirection: 'row', alignItems: 'flex-end', marginBottom: 12, gap: 8 },
   msgRowMine: { justifyContent: 'flex-end' },
-  msgAvatar: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#F3E8FF' },
-  msgAvatarPlaceholder: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center' },
+  msgAvatar: { width: 32, height: 32, borderRadius: 3, backgroundColor: C.primaryLight },
+  msgAvatarPlaceholder: { width: 32, height: 32, borderRadius: 3, backgroundColor: C.primaryLight, alignItems: 'center', justifyContent: 'center' },
   msgAvatarText: { color: C.primary, fontSize: 13, fontWeight: '700' },
   bubbleWrap: { alignItems: 'flex-start', maxWidth: '75%' },
   bubbleWrapMine: { alignItems: 'flex-end' },
-  bubble: { backgroundColor: C.card, borderRadius: 16, borderBottomLeftRadius: 4, paddingHorizontal: 14, paddingVertical: 10, borderWidth: 1, borderColor: C.border },
-  bubbleMine: { backgroundColor: C.primary, borderColor: C.primary, borderBottomLeftRadius: 16, borderBottomRightRadius: 4 },
+  bubble: { backgroundColor: C.card, borderRadius: 3, borderBottomLeftRadius: 4, paddingHorizontal: 14, paddingVertical: 10, borderWidth: 1, borderColor: C.border },
+  bubbleMine: { backgroundColor: C.primaryBg, borderColor: C.primaryLight, borderBottomLeftRadius: 16, borderBottomRightRadius: 4 },
   bubbleFailed: { opacity: 0.75 },
   mineBubbleLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   sendFailedMark: { width: 20, height: 20, borderRadius: 10, backgroundColor: C.danger, color: '#fff', textAlign: 'center', fontWeight: '900', lineHeight: 20 },
   bubbleText: { fontSize: 15, color: C.text, lineHeight: 22 },
-  bubbleTextMine: { color: '#fff' },
+  bubbleTextMine: { color: C.text },
   bubbleTime: { fontSize: 11, color: C.muted, marginTop: 4, marginHorizontal: 4 },
 
   inputBar: { flexDirection: 'row', padding: 12, gap: 8, borderTopWidth: 1, borderTopColor: C.border, backgroundColor: C.card, alignItems: 'center' },
   msgInput: { flex: 1, borderWidth: 1, borderColor: C.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: Platform.OS === 'ios' ? 10 : 8, fontSize: 15, color: C.text, backgroundColor: C.inputBg },
   sendBtn: { backgroundColor: C.primary, paddingHorizontal: 16, borderRadius: 10, justifyContent: 'center' },
   sendBtnText: { color: '#fff', fontWeight: '700', fontSize: 14 },
-  inviteIconBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#FFF0F6', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: C.border },
+  inviteIconBtn: { width: 40, height: 40, borderRadius: 3, backgroundColor: C.primaryBg, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: C.border },
   inviteIconBtnText: { fontSize: 20 },
   // 邀请卡片（消息泡泡）
-  inviteCard: { backgroundColor: '#FFF0F6', borderWidth: 1, borderColor: C.border, borderRadius: 14, padding: 12, gap: 4 },
+  inviteCard: { backgroundColor: C.primaryBg, borderWidth: 1, borderColor: C.border, borderRadius: 3, padding: 12, gap: 4 },
   inviteCardLabel: { fontSize: 11, color: C.primary, fontWeight: '700' },
   inviteCardPlace: { fontSize: 15, color: C.text, fontWeight: '700', marginTop: 2 },
   inviteCardTime: { fontSize: 13, color: C.muted },
@@ -1458,30 +1332,30 @@ const styles = StyleSheet.create({
   emptyChat: { alignItems: 'center', paddingTop: 60, paddingHorizontal: 20 },
   emptyChatTitle: { fontSize: 18, fontWeight: '700', color: C.text, marginBottom: 8 },
   emptyChatSub: { fontSize: 14, color: C.muted },
-  quickReply: { backgroundColor: C.card, borderWidth: 1, borderColor: C.border, borderRadius: 20, paddingHorizontal: 16, paddingVertical: 10, marginBottom: 8 },
+  quickReply: { backgroundColor: C.card, borderWidth: 1, borderColor: C.border, borderRadius: 3, paddingHorizontal: 16, paddingVertical: 10, marginBottom: 8 },
   quickReplyText: { fontSize: 14, color: C.text },
 
   timelineBox: { backgroundColor: C.card, marginHorizontal: 16, marginBottom: 8, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: C.border },
   timelineTitle: { fontSize: 13, fontWeight: '700', color: C.text, marginBottom: 8 },
   timelineEmpty: { fontSize: 12, color: C.muted, textAlign: 'center', paddingVertical: 8 },
-  timelineRow: { paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: '#FCE7F3' },
+  timelineRow: { paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: C.primaryLight },
   timelinePlace: { fontSize: 13, fontWeight: '600', color: C.primary },
   timelineTime: { fontSize: 11, color: C.muted, marginTop: 2 },
 
-  todayBadge: { backgroundColor: '#FCE7F3', borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
+  todayBadge: { backgroundColor: C.primaryLight, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
   todayBadgeText: { fontSize: 11, fontWeight: '700', color: C.primary },
 
   // ➕ 加好友
-  addFriendBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 14, backgroundColor: C.primary },
+  addFriendBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 3, backgroundColor: C.primary },
   addFriendBtnText: { color: '#fff', fontSize: 12, fontWeight: '700' },
   addFriendEmpty: { textAlign: 'center', color: C.muted, fontSize: 13, paddingVertical: 24 },
-  addFriendRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#FCE7F3' },
-  addFriendAvatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: C.border },
+  addFriendRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: C.primaryLight },
+  addFriendAvatar: { width: 40, height: 40, borderRadius: 3, backgroundColor: C.border },
   addFriendAvatarPh: { alignItems: 'center', justifyContent: 'center' },
   addFriendAvatarPhText: { color: C.primary, fontSize: 14, fontWeight: '700' },
   addFriendName: { fontSize: 14, fontWeight: '700', color: C.text },
   addFriendBio: { fontSize: 12, color: C.muted, marginTop: 2 },
-  addFriendActBtn: { paddingHorizontal: 14, paddingVertical: 7, borderRadius: 14, backgroundColor: C.primary, minWidth: 64, alignItems: 'center' },
+  addFriendActBtn: { paddingHorizontal: 14, paddingVertical: 7, borderRadius: 3, backgroundColor: C.primary, minWidth: 64, alignItems: 'center' },
   addFriendActBtnText: { color: '#fff', fontSize: 13, fontWeight: '700' },
 
   pressed: { opacity: 0.85 },

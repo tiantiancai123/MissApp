@@ -1,5 +1,7 @@
+import { getCoreDiagnostics, clearCoreDiagnostics } from '../lib/coreDiagnostics';
 import React, { useEffect, useState } from 'react';
-import { Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, ScrollView, Share, StyleSheet, View } from "react-native";
+import { Text } from "./Paper";
 import {
   clearDebugLogs,
   formatEntry,
@@ -25,7 +27,7 @@ export function DebugLogModal({ visible, onClose }: Props) {
     return () => unsub();
   }, [visible]);
 
-  const dump = entries.slice().reverse().map(formatEntry).join('\n');
+  const dump = JSON.stringify(getCoreDiagnostics(), null, 2) + '\n' + entries.slice().reverse().map(formatEntry).join('\n');
 
   async function copyAll() {
     try {
@@ -45,12 +47,13 @@ export function DebugLogModal({ visible, onClose }: Props) {
             <Pressable onPress={copyAll} style={({ pressed }) => [styles.btn, pressed && styles.pressed]}>
               <Text style={styles.btnText}>分享</Text>
             </Pressable>
-            <Pressable onPress={() => { clearDebugLogs(); setEntries([]); }} style={({ pressed }) => [styles.btn, styles.btnDanger, pressed && styles.pressed]}>
+            <Pressable onPress={() => { clearDebugLogs(); clearCoreDiagnostics(); setEntries([]); }} style={({ pressed }) => [styles.btn, styles.btnDanger, pressed && styles.pressed]}>
               <Text style={styles.btnText}>清空</Text>
             </Pressable>
           </View>
         </View>
         <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12 }}>
+<Text selectable style={styles.line}>{JSON.stringify(getCoreDiagnostics(), null, 2)}</Text>
           {entries.length === 0 ? (
             <Text style={styles.empty}>还没有日志。触发一次定位/搜索后再回来看。</Text>
           ) : (

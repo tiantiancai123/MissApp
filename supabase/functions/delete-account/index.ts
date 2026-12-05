@@ -17,33 +17,40 @@
 //   const { error } = await supabase.functions.invoke('delete-account');
 
 // @ts-expect-error - Deno 远端模块在 TypeScript 编辑器中不解析；运行时由 Edge runtime 提供
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
   });
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS });
-  if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405);
+  if (req.method === "OPTIONS")
+    return new Response("ok", { headers: CORS_HEADERS });
+  if (req.method !== "POST")
+    return jsonResponse({ error: "Method not allowed" }, 405);
 
-  const SUPABASE_URL = Deno.env.get('SUPABASE_URL');
-  const SERVICE_ROLE = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
+  const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   if (!SUPABASE_URL || !SERVICE_ROLE) {
-    return jsonResponse({ error: '服务未配置（缺 SUPABASE_URL / SERVICE_ROLE_KEY）' }, 503);
+    return jsonResponse(
+      { error: "服务未配置（缺 SUPABASE_URL / SERVICE_ROLE_KEY）" },
+      503,
+    );
   }
 
-  const auth = req.headers.get('authorization') || '';
-  if (!auth.startsWith('Bearer ')) return jsonResponse({ error: '未登录' }, 401);
+  const auth = req.headers.get("authorization") || "";
+  if (!auth.startsWith("Bearer "))
+    return jsonResponse({ error: "未登录" }, 401);
 
   // 用用户的 access_token 反查 user，确认调用者身份
   const userClient = createClient(SUPABASE_URL, SERVICE_ROLE, {
@@ -51,43 +58,58 @@ Deno.serve(async (req: Request) => {
   });
   const { data: userRes, error: userErr } = await userClient.auth.getUser();
   const user = userRes?.user;
-  if (userErr || !user) return jsonResponse({ error: '会话已失效，请重新登录' }, 401);
+  if (userErr || !user)
+    return jsonResponse({ error: "会话已失效，请重新登录" }, 401);
 
   const uid = user.id;
 
   // 用 service_role 进入「删数据」流程
   const admin = createClient(SUPABASE_URL, SERVICE_ROLE);
 
-  // 1) Storage 文件清理：avatars / post-images 都按 `<uid>/...` 前缀组织
-  for (const bucket of ['avatars', 'post-images']) {
-    try {
-      const { data: list } = await admin.storage.from(bucket).list(uid, { limit: 1000 });
-      const paths = (list || []).map((f: { name: string }) => `${uid}/${f.name}`);
-      // post-images 还有 `${uid}/${postId}/${i}.ext` 这一层，递归一次
-      if (bucket === 'post-images') {
-        for (const f of list || []) {
-          // f 可能是 "目录"（无 metadata）或文件
-          const name = (f as { name: string }).name;
-          const isFolder = !((f as { metadata?: unknown }).metadata);
-          if (isFolder) {
-            const sub = await admin.storage.from(bucket).list(`${uid}/${name}`, { limit: 1000 });
-            for (const g of sub.data || []) {
-              paths.push(`${uid}/${name}/${(g as { name: string }).name}`);
-            }
-          }
-        }
+  // Delete every page and depth. Failure must not be reported as successful deletion.
+  async function collectFiles(
+    bucket: string,
+    prefix: string,
+  ): Promise<string[]> {
+    const result: string[] = [];
+    for (let offset = 0; ; offset += 100) {
+      const { data, error } = await admin.storage
+        .from(bucket)
+        .list(prefix, {
+          limit: 100,
+          offset,
+          sortBy: { column: "name", order: "asc" },
+        });
+      if (error) throw error;
+      for (const entry of data || []) {
+        const path = `${prefix}/${entry.name}`;
+        if (entry.id) result.push(path);
+        else result.push(...(await collectFiles(bucket, path)));
       }
-      if (paths.length) {
-        await admin.storage.from(bucket).remove(paths).catch(() => {});
-      }
-    } catch {
-      // 单个 bucket 失败不阻塞主删除流程；残余文件不再被引用，公开 url 也无意义
+      if (!data || data.length < 100) break;
     }
+    return result;
+  }
+  try {
+    for (const bucket of ["avatars", "post-images"]) {
+      const paths = await collectFiles(bucket, uid);
+      for (let i = 0; i < paths.length; i += 100) {
+        const { error } = await admin.storage
+          .from(bucket)
+          .remove(paths.slice(i, i + 100));
+        if (error) throw error;
+      }
+    }
+  } catch {
+    return jsonResponse(
+      { error: "图片清理尚未完成，账号暂未注销，请重试或联系客服。" },
+      500,
+    );
   }
 
   // 2) RPC 走 SECURITY DEFINER，把业务表 + auth.users 一次性清干净
   //    rpc_delete_my_account 内部用 auth.uid() 判断，所以这里要带用户 token 调
-  const { error: rpcErr } = await userClient.rpc('rpc_delete_my_account');
+  const { error: rpcErr } = await userClient.rpc("rpc_delete_my_account");
   if (rpcErr) {
     return jsonResponse({ error: `账号删除失败：${rpcErr.message}` }, 500);
   }

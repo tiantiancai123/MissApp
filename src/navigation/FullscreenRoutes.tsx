@@ -1,3 +1,5 @@
+import { PlanRoute } from '../weekend/PlanRoute';
+import { Messages } from '../weekend/Messages';
 import React, { useCallback } from 'react';
 import { GestureBackView } from '../components/GestureBackView';
 import { FootprintsScreen } from '../components/FootprintsScreen';
@@ -28,6 +30,7 @@ export function FullscreenRoutes({ authUserId }: Props) {
 
   const {
     authedScreen,
+    prevScreen,
     pendingChatMatchId,
     matchesMode,
     todayRouteOrigin,
@@ -49,7 +52,11 @@ export function FullscreenRoutes({ authUserId }: Props) {
     [dispatch],
   );
 
-  if (authedScreen === 'footprints') {
+  if (authedScreen === 'footprints' || authedScreen === 'myFootprints') {
+    const backFromFootprints = () => {
+      dispatch({ type: 'setFootprintsProfileView', view: null });
+      go(prevScreen);
+    };
     return footprintsProfileView ? (
       <GestureBackView onBack={() => dispatch({ type: 'setFootprintsProfileView', view: null })}>
       <UserProfileScreen
@@ -60,102 +67,101 @@ export function FullscreenRoutes({ authUserId }: Props) {
       />
       </GestureBackView>
     ) : (
-      <GestureBackView onBack={() => {
-        dispatch({ type: 'setFootprintsProfileView', view: null });
-        go('hub');
-      }}>
       <FootprintsScreen
+        initialScope="mine"
         userId={authUserId}
-        onBack={() => {
-          dispatch({ type: 'setFootprintsProfileView', view: null });
-          go('hub');
-        }}
+        onBack={backFromFootprints}
         openCompose={footprintsOpenCompose}
+        initialBody={nav.footprintsDraft || undefined}
+        onPlan={() => go('hub')}
         onComposeOpened={() => dispatch({ type: 'consumeFootprintsCompose' })}
         onOpenUserProfile={(id, hero) =>
           dispatch({ type: 'setFootprintsProfileView', view: { id, hero } })
         }
       />
-      </GestureBackView>
     );
   }
 
   if (authedScreen === 'matches') {
+    const backFromMatches = () => {
+      dispatch({ type: 'setPendingChatMatchId', id: null });
+      const back = getMatchesBackScreen(matchesMode, todayRouteOrigin, prevScreen);
+      dispatch({ type: 'setMatchesMode', mode: 'full' });
+      go(back);
+    };
+    if (matchesMode === 'full') return <Messages userId={authUserId} onBack={backFromMatches} onUnreadChange={reportMatchesUnread} />;
     return (
-      <GestureBackView onBack={() => {
-        dispatch({ type: 'setPendingChatMatchId', id: null });
-        const back = getMatchesBackScreen(matchesMode, todayRouteOrigin);
-        dispatch({ type: 'setMatchesMode', mode: 'full' });
-        go(back);
-      }}>
       <MatchesScreen
         userId={authUserId}
         initialMatchId={pendingChatMatchId}
         mode={matchesMode}
-        onBack={() => {
-          dispatch({ type: 'setPendingChatMatchId', id: null });
-          const back = getMatchesBackScreen(matchesMode, todayRouteOrigin);
-          dispatch({ type: 'setMatchesMode', mode: 'full' });
-          go(back);
-        }}
+        onBack={backFromMatches}
         onUnreadChange={reportMatchesUnread}
       />
-      </GestureBackView>
     );
   }
 
   if (authedScreen === 'editProfile') {
-    return <EditProfileScreen userId={authUserId} onBack={() => go('hub')} />;
+    const backFromEdit = () => go(prevScreen);
+    return (
+      <GestureBackView onBack={backFromEdit}>
+        <EditProfileScreen userId={authUserId} onBack={backFromEdit} />
+      </GestureBackView>
+    );
   }
 
   if (authedScreen === 'planDetail' && activePlanId) {
+    const backFromPlan = () => go(planDetailOrigin);
     return (
-      <PlanDetailScreen
-        planId={activePlanId}
-        userId={authUserId}
-        initialPlan={activePlan ?? getStalePlanById(authUserId, activePlanId) ?? undefined}
-        onBack={() => go(planDetailOrigin)}
-        onStartTracking={(plan) => enterTodayRoute(plan, 'planDetail')}
-      />
+      <GestureBackView onBack={backFromPlan}>
+        <PlanRoute id={activePlanId} userId={authUserId} initial={activePlan} onBack={backFromPlan} onStart={(plan) => enterTodayRoute(plan, 'planDetail')} onRecord={draft => dispatch({ type: 'openFootprintsCompose', draft })} />
+      </GestureBackView>
     );
   }
 
   if (authedScreen === 'todayDone') {
+    const backFromDone = () => go('hub');
     return (
-      <TodayCompletedScreen
-        userId={authUserId}
-        onBack={() => go('hub')}
-        onOpenMatchChat={(matchId) => openMatches('todayMatch', matchId)}
-        onOpenPlanRoute={(plan) => enterTodayRoute(plan, 'todayDone')}
-      />
+      <GestureBackView onBack={backFromDone}>
+        <TodayCompletedScreen
+          userId={authUserId}
+          onBack={backFromDone}
+          onOpenMatchChat={(matchId) => openMatches('todayMatch', matchId)}
+          onOpenPlanRoute={(plan) => enterTodayRoute(plan, 'todayDone')}
+        />
+      </GestureBackView>
     );
   }
 
   if (authedScreen === 'todayRoute' && activePlan) {
+    const backFromRoute = () => go(getTodayRouteBackScreen(todayRouteOrigin));
     return (
-      <TodayRouteScreen
-        plan={activePlan}
-        userId={authUserId}
-        onBack={() => {
-          go(getTodayRouteBackScreen(todayRouteOrigin));
-        }}
-        onGoMatches={(matchId) => openMatches('todayMatch', matchId)}
-        onGoTodayDone={() => go('todayDone')}
-      />
+      <GestureBackView onBack={backFromRoute}>
+        <TodayRouteScreen
+          plan={activePlan}
+          userId={authUserId}
+          onBack={backFromRoute}
+          onGoMatches={(matchId) => openMatches('todayMatch', matchId)}
+          onGoTodayDone={() => go('todayDone')}
+        />
+      </GestureBackView>
     );
   }
 
   if (authedScreen === 'savedPlans') {
+    const backFromSaved = () => go(prevScreen);
     return (
-      <SavedPlansScreen
-        savedPlans={savedPlans}
-        onBack={() => go('hub')}
-        onOpenPlanDetail={(planId) => openPlanDetail({ planId, origin: 'savedPlans' })}
-        onPlansChange={(plans) => {
-          dispatch({ type: 'setSavedPlans', plans });
-          setSavedPlansCache(authUserId, plans);
-        }}
-      />
+      <GestureBackView onBack={backFromSaved}>
+        <SavedPlansScreen
+          savedPlans={savedPlans}
+          onBack={backFromSaved}
+          onOpenPlanDetail={(planId) => openPlanDetail({ planId, origin: 'savedPlans' })}
+          onPlansChange={(plans) => {
+            dispatch({ type: 'setSavedPlans', plans });
+            setSavedPlansCache(authUserId, plans);
+          }}
+        />
+      </GestureBackView>
     );
   }
 
@@ -163,5 +169,5 @@ export function FullscreenRoutes({ authUserId }: Props) {
 }
 
 export function isFullscreenAuthedRoute(screen: AuthedScreen): boolean {
-  return screen !== 'hub' && screen !== 'my' && screen !== 'dayPlan' && screen !== 'footprints' && screen !== 'matches';
+  return screen !== 'hub' && screen !== 'my' && screen !== 'dayPlan' && screen !== 'footprints' && screen !== 'matches' && screen !== 'savedPlans';
 }

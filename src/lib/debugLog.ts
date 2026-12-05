@@ -12,6 +12,7 @@ const MAX_ENTRIES = 300;
 const listeners = new Set<() => void>();
 
 export function logDebug(tag: string, data?: any): void {
+  if (typeof __DEV__ === 'undefined' || !__DEV__) return;
   buffer.push({ t: Date.now(), tag, data });
   if (buffer.length > MAX_ENTRIES) buffer.shift();
   for (const fn of listeners) {

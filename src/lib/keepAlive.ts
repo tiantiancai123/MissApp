@@ -42,7 +42,7 @@ function getPingIntervalMs(): number {
  *
  * 部署完一次 `supabase functions deploy ai-plan` 之后，把这里改成 true 即可。
  */
-const ENABLE_AI_PLAN_PING = true;
+const ENABLE_AI_PLAN_PING = false;
 
 const PING_TARGETS: Array<{ fn: 'ai-plan' | 'amap-proxy'; body: Record<string, unknown> }> = [
   // amap-proxy：即使是老版本，收到 unknown action 也只是 400 不会调用高德 API，

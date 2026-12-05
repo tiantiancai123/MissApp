@@ -8,8 +8,10 @@
       "developmentClient": true,
       "distribution": "internal",
       "env": {
-        "EXPO_PUBLIC_SUPABASE_URL": "https://ddnvnfwszgtcfznrhqyu.supabase.co",
-        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y"
+        "EXPO_PUBLIC_SUPABASE_URL": "https://api.saoirse.asia",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y",
+        "EXPO_PUBLIC_PRIVACY_POLICY_URL": "https://REPLACE-ME.example.com/privacy",
+        "EXPO_PUBLIC_TERMS_URL": "https://REPLACE-ME.example.com/terms"
       }
     },
     "preview": {
@@ -18,15 +20,20 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_SUPABASE_URL": "https://ddnvnfwszgtcfznrhqyu.supabase.co",
-        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y"
+        "EXPO_PUBLIC_SUPABASE_URL": "https://api.saoirse.asia",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y",
+        "EXPO_PUBLIC_PRIVACY_POLICY_URL": "https://REPLACE-ME.example.com/privacy",
+        "EXPO_PUBLIC_TERMS_URL": "https://REPLACE-ME.example.com/terms"
       }
     },
     "production": {
       "autoIncrement": true,
       "env": {
-        "EXPO_PUBLIC_SUPABASE_URL": "https://ddnvnfwszgtcfznrhqyu.supabase.co",
-        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y"
+        "EXPO_PUBLIC_SUPABASE_URL": "https://api.saoirse.asia",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkbnZuZndzemd0Y2Z6bnJocXl1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ5MzEyOTIsImV4cCI6MjA5MDUwNzI5Mn0.aSKc1oim6ewWZgbcLvgawopxUAtZd6JxO6DSoXKNU3Y",
+        "EXPO_PUBLIC_PRIVACY_POLICY_URL": "https://REPLACE-ME.example.com/privacy",
+        "EXPO_PUBLIC_TERMS_URL": "https://REPLACE-ME.example.com/terms",
+        "EXPO_PUBLIC_APP_ENV": "production"
       }
     }
   },

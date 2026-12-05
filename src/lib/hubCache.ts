@@ -3,6 +3,8 @@ import { supabase } from './supabase';
 import { loadTodayPlan, type SavedPlan } from './plansApi';
 import { loadTodayCheckins, loadCheckinsCountSince, type Checkin } from './checkinApi';
 import { loadTotalUnread } from './matchApi';
+import { getLocalDay, getLocalMonthStartISO } from './localDay';
+import { captureException } from './monitoring';
 
 /**
  * 首页 Hub 的"内存级预热缓存"。
@@ -39,20 +41,30 @@ const CACHE_TTL_MS = 30 * 1000; // 30 秒之内的缓存视为新鲜
 const PERSIST_KEY_PREFIX = 'hubCache:v1:';
 const persistKey = (userId: string) => PERSIST_KEY_PREFIX + userId;
 
+export type HubRefreshResult = {
+  /** 刷新成功时为最新数据；失败时为旧缓存（可能为 null） */
+  data: HubCacheData | null;
+  /** 任一子查询出错时非空；此时 data 是未被覆盖的旧缓存 */
+  error: Error | null;
+};
+
 let cache: HubCacheData | null = null;
 let cacheUserId: string | null = null;
-let inflight: Promise<HubCacheData | null> | null = null;
+let inflight: Promise<HubRefreshResult> | null = null;
+/** inflight 去重要单独记录 userId：首次登录时 cacheUserId 还是 null，不能拿它判断 */
+let inflightUserId: string | null = null;
+let generation = 0;
 
 /** 缓存是否新鲜（针对当前用户、未过期） */
 export function getHubCache(userId: string): HubCacheData | null {
-  if (!cache || cacheUserId !== userId) return null;
+  if (!cache || cacheUserId !== userId || cache.cacheDay !== getLocalDay()) return null;
   if (Date.now() - cache.loadedAt > CACHE_TTL_MS) return null;
   return cache;
 }
 
 /** 拿当前缓存（不考虑新鲜度，用作后台 fallback 立即渲染） */
 export function getStaleHubCache(userId: string): HubCacheData | null {
-  if (!cache || cacheUserId !== userId) return null;
+  if (!cache || cacheUserId !== userId || cache.cacheDay !== getLocalDay()) return null;
   return cache;
 }
 
@@ -68,13 +80,17 @@ export function getStaleHubCache(userId: string): HubCacheData | null {
  *   - schema mismatch 一律返回 null（后续 prewarm 会写入新数据覆盖）
  */
 export async function hydrateHubCacheFromStorage(userId: string): Promise<HubCacheData | null> {
+  const startedGeneration = generation;
   try {
     const raw = await AsyncStorage.getItem(persistKey(userId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as HubCacheData;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalDay();
     // 跨日的旧缓存不能用：今日打卡数、今日 checkins、todayPlan 都会失效
     if (parsed.cacheDay !== today) return null;
+    // 网络结果可能先返回，不能再用磁盘旧数据覆盖。
+    if (cacheUserId === userId && cache && cache.loadedAt >= parsed.loadedAt) return cache;
+    if (generation !== startedGeneration) return null;
     cache = parsed;
     cacheUserId = userId;
     return parsed;
@@ -127,42 +143,68 @@ export function upsertStaleHubTodayCheckins(
 export async function prewarmHub(
   userId: string,
   opts?: { force?: boolean },
-): Promise<HubCacheData | null> {
-  if (!opts?.force && inflight && cacheUserId === userId) return inflight;
+): Promise<HubRefreshResult> {
+  const freshCache = getHubCache(userId);
+  if (!opts?.force && freshCache) return { data: freshCache, error: null };
+  const startedGeneration = generation;
+  // 同一用户的并发调用合并（useHubHydration 与 HubScreen 首次几乎同时触发）
+  if (!opts?.force && inflight && inflightUserId === userId) return inflight;
+  if (opts?.force && inflight && inflightUserId === userId) {
+    // force 刷新也不必与正在进行的那次并发打 4 个请求：等它结束后再跑一次
+    await inflight.catch(() => {});
+  }
 
-  const promise = (async () => {
-    const today = new Date().toISOString().slice(0, 10);
-    const monthStart = new Date();
-    monthStart.setDate(1);
-    monthStart.setHours(0, 0, 0, 0);
+  const staleForUser = (): HubCacheData | null => (cache && cacheUserId === userId ? cache : null);
+
+  const promise = (async (): Promise<HubRefreshResult> => {
+    const today = getLocalDay();
+    const monthStartISO = getLocalMonthStartISO();
 
     try {
-      const [planRes, checkinsRes, visits, unread] = await Promise.all([
+      const [planRes, checkinsRes, visitsRes, unread] = await Promise.all([
         loadTodayPlan(supabase, userId, today),
         loadTodayCheckins(supabase, userId),
-        loadCheckinsCountSince(supabase, userId, monthStart.toISOString()),
+        loadCheckinsCountSince(supabase, userId, monthStartISO),
         loadTotalUnread(supabase, userId),
       ]);
+      // 任一子查询出错：不要把 "todayPlan: null / checkins: []" 当真数据写入内存与磁盘，
+      // 否则 Hub 会错误显示"今天还没有计划"并把错误结果落盘
+      const firstError = planRes.error || checkinsRes.error || visitsRes.error;
+      if (firstError) {
+        captureException(firstError, { tags: { source: 'prewarmHub' } });
+        return { data: staleForUser(), error: firstError };
+      }
       const checkinsArr = checkinsRes.checkins;
       const fresh: HubCacheData = {
         cacheDay: today,
         todayPlan: planRes.plan,
         todayCheckedCount: checkinsArr.length,
         todayCheckins: checkinsArr,
-        monthlyVisits: visits,
+        monthlyVisits: visitsRes.count,
         totalUnread: unread,
         loadedAt: Date.now(),
       };
+      if (generation !== startedGeneration) return { data: null, error: null };
       cache = fresh;
       cacheUserId = userId;
       persistCache();
-      return fresh;
-    } catch {
-      return null;
+      return { data: fresh, error: null };
+    } catch (e) {
+      const err = e instanceof Error ? e : new Error(String(e));
+      captureException(err, { tags: { source: 'prewarmHub' } });
+      return { data: staleForUser(), error: err };
     }
   })();
 
-  inflight = promise.finally(() => { inflight = null; });
+  const tracked: Promise<HubRefreshResult> = promise.finally(() => {
+    // 只清掉"自己这一次"，避免 force 刷新结束时误清后来者的 inflight
+    if (inflight === tracked) {
+      inflight = null;
+      inflightUserId = null;
+    }
+  });
+  inflight = tracked;
+  inflightUserId = userId;
   return promise;
 }
 
@@ -175,8 +217,18 @@ export function getStalePlanById(userId: string, planId: string): SavedPlan | nu
 
 /** 退登/切账号时清掉（同时擦除磁盘） */
 export function clearHubCache() {
+  generation += 1;
   if (cacheUserId) AsyncStorage.removeItem(persistKey(cacheUserId)).catch(() => {});
   cache = null;
   cacheUserId = null;
   inflight = null;
+  inflightUserId = null;
+}
+
+/** 计划发生写入后保留旧快照，但下次进入首页必须刷新。 */
+export function invalidateHubCache() {
+  generation += 1;
+  if (cache) cache = { ...cache, loadedAt: 0 };
+  inflight = null;
+  inflightUserId = null;
 }

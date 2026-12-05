@@ -6,9 +6,9 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Text,
   View,
-} from 'react-native';
+} from "react-native";
+import { Text } from "./Paper";
 import { Image } from './CachedImage';
 import type { Checkin } from '../lib/checkinApi';
 import { distanceMeters } from '../lib/checkinApi';
@@ -201,10 +201,10 @@ export function DayShareCardModal({ visible, onClose, date, planTitle, checkins,
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
-  cardWrap: { backgroundColor: '#FFF6FA', borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingTop: 20, paddingHorizontal: 16, maxHeight: '92%' },
+  cardWrap: { backgroundColor: C.primaryBg, borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingTop: 20, paddingHorizontal: 16, maxHeight: '92%' },
   card: {
     backgroundColor: C.card,
-    borderRadius: 20,
+    borderRadius: 3,
     padding: 22,
     borderWidth: 2,
     borderColor: C.border,
@@ -220,15 +220,15 @@ const styles = StyleSheet.create({
   cardTitle: { fontSize: 22, fontWeight: '800', color: C.text, textAlign: 'center', marginTop: 6 },
   cardSubtitle: { fontSize: 13, color: C.primary, textAlign: 'center', marginTop: 4 },
   placesWrap: { marginTop: 18, gap: 10 },
-  placeRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#FFF8FB', borderRadius: 12, padding: 12, gap: 10 },
+  placeRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.successBg, borderRadius: 12, padding: 12, gap: 10 },
   placeIndex: { width: 26, height: 26, borderRadius: 13, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' },
   placeIndexText: { color: '#fff', fontSize: 12, fontWeight: '700' },
   placeName: { fontSize: 14, fontWeight: '600', color: C.text },
   placeTime: { fontSize: 11, color: C.muted, marginTop: 2 },
   photoGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 14 },
-  photoCell: { width: '49%', aspectRatio: 1, borderRadius: 10, overflow: 'hidden', backgroundColor: '#F5E6EE' },
+  photoCell: { width: '49%', aspectRatio: 1, borderRadius: 10, overflow: 'hidden', backgroundColor: C.primaryBg },
   photoImg: { width: '100%', height: '100%' },
-  statsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginTop: 18, paddingVertical: 12, backgroundColor: '#FFF0F6', borderRadius: 12, gap: 0 },
+  statsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginTop: 18, paddingVertical: 12, backgroundColor: C.successBg, borderRadius: 12, gap: 0 },
   statBox: { flex: 1, alignItems: 'center' },
   statValue: { fontSize: 22, fontWeight: '800', color: C.primary },
   statLabel: { fontSize: 11, color: C.muted, marginTop: 2 },
@@ -237,7 +237,7 @@ const styles = StyleSheet.create({
   cardBottomDecor: { alignItems: 'center', marginTop: 16 },
   cardBottomFlower: { fontSize: 11, color: C.muted, letterSpacing: 1 },
   actions: { gap: 10, marginTop: 16, paddingBottom: 16 },
-  shareBtn: { backgroundColor: C.primary, borderRadius: 14, paddingVertical: 14, alignItems: 'center' },
+  shareBtn: { backgroundColor: C.primary, borderRadius: 3, paddingVertical: 14, alignItems: 'center' },
   shareBtnText: { color: '#fff', fontSize: 15, fontWeight: '700' },
   tipText: { fontSize: 12, color: C.muted, textAlign: 'center', paddingHorizontal: 12 },
   closeBtn: { paddingVertical: 10, alignItems: 'center' },

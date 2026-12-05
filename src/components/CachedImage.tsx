@@ -1,37 +1,76 @@
-/**
- * CachedImage —— 全局统一的图片组件。
- *
- * 解决两个问题：
- *   1) APP 之前一部分屏幕用 expo-image，一部分屏幕用 React Native 原生 Image。
- *      RN 原生 Image 没磁盘缓存，每次进同一屏头像/帖子图都会重下，
- *      在网络延迟 150ms+ 的情况下"卡感"很明显。
- *   2) 即使是 expo-image，默认行为也只走 disk cache（首次启动后内存里没东西，
- *      还得读一次磁盘）。memory-disk 双层缓存 + 平滑 transition 可以让
- *      "二次出现的同一张图"几乎瞬时显示。
- *
- * 用法：
- *   import { CachedImage as Image } from '../components/CachedImage';
- *   <Image source={{ uri }} style={...} />
- *
- * 故意保持和 expo-image 完全一致的 props 签名（透传所有 props），所以
- * 全局替换 import 路径就行，不用改任何调用代码。
- */
-import React from 'react';
-import { Image as ExpoImage, ImageProps } from 'expo-image';
+import React, { useEffect, useState } from "react";
+import { Image as ExpoImage, ImageProps } from "expo-image";
+import { SUPABASE_URL } from "../../supabaseConfig";
+import { publicStorageUrl } from "../lib/storageUrl";
+import { thumbnailUrl } from "../lib/imageVariants";
+import { downloadProtectedImage, onPrivateImagesCleared, privateImageGeneration, protectedImagePath, protectedThumbnail } from '../lib/protectedImages';
+import { supabase } from '../lib/supabase';
+import { Platform } from 'react-native';
 
-export type CachedImageProps = ImageProps;
+function ProtectedImage({ path, fullSize = false, ...props }: CachedImageProps & { path: string }) {
+  const [uri, setUri] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    let releaseUrl: string | undefined;
+    const started = privateImageGeneration();
+    const clear = onPrivateImagesCleared(() => { live = false; setUri(null); if (releaseUrl) URL.revokeObjectURL(releaseUrl); });
+    const read = async () => {
+      let blob: Blob;
+      try { blob = await downloadProtectedImage(supabase, fullSize ? path : protectedThumbnail(path)); }
+      catch (error) { if (fullSize || path === protectedThumbnail(path)) throw error; blob = await downloadProtectedImage(supabase, path); }
+      if (!live || started !== privateImageGeneration()) return;
+      let result: string;
+      if (Platform.OS === 'web') { releaseUrl = URL.createObjectURL(blob); result = releaseUrl; }
+      else result = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(new Error('无法读取图片')); reader.readAsDataURL(blob);
+      });
+      if (live && started === privateImageGeneration()) setUri(result);
+    };
+    void read().catch(() => { if (live) props.onError?.({ error: '图片加载失败，请重新登录或重试' }); });
+    return () => { live = false; clear(); if (releaseUrl) URL.revokeObjectURL(releaseUrl); };
+  }, [path, fullSize]);
+  return <ExpoImage {...props} source={uri ? { uri } : undefined} cachePolicy="none" />;
+}
 
-export function CachedImage(props: CachedImageProps) {
-  // memory-disk = 内存 + 磁盘双层缓存（最优体验）
-  // transition  = 出图时 80ms 淡入，避免"突然出现"的硬切感
+export type CachedImageProps = ImageProps & { fullSize?: boolean };
+function ResolvedImage({ fullSize = false, ...props }: CachedImageProps) {
+  const [fallback, setFallback] = useState(false);
+  let hasThumbnail = false;
+  const rewrite = (value: string | { uri?: string }) => {
+    const uri = typeof value === "string" ? value : value.uri;
+    if (!uri) return value;
+    const full = publicStorageUrl(uri, SUPABASE_URL);
+    const small = thumbnailUrl(full);
+    hasThumbnail ||= small !== full;
+    const resolved = fullSize || fallback ? full : small;
+    return typeof value === "string" ? resolved : { ...value, uri: resolved };
+  };
+  const raw = props.source;
+  const source = Array.isArray(raw)
+    ? (raw.map(rewrite) as ImageProps["source"])
+    : raw && typeof raw !== "number"
+      ? rewrite(raw)
+      : raw;
   return (
     <ExpoImage
       cachePolicy="memory-disk"
       transition={80}
       {...props}
+      source={source}
+      onError={(event) => {
+        if (!fullSize && !fallback && hasThumbnail) setFallback(true);
+        else props.onError?.(event);
+      }}
     />
   );
 }
-
-// 同名导出，方便 `import { Image } from '../components/CachedImage'` 这种写法
+export function CachedImage(props: CachedImageProps) {
+  const raw = props.source;
+  const uri = typeof raw === 'string' ? raw : raw && !Array.isArray(raw) && typeof raw !== 'number' ? raw.uri : undefined;
+  const path = uri ? protectedImagePath(uri) : null;
+  if (path) return <ProtectedImage key={path} {...props} path={path} />;
+  // Reset fallback when recycled list cells start displaying a different image.
+  return <ResolvedImage key={JSON.stringify(props.source)} {...props} />;
+}
 export { CachedImage as Image };

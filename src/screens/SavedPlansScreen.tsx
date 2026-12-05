@@ -1,5 +1,7 @@
+import { invalidateHubCache } from '../lib/hubCache';
 import React from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Text } from "../components/Paper";
 import { C } from '../lib/theme';
 import { deleteSavedPlan, type SavedPlan } from '../lib/plansApi';
 import { supabase } from '../lib/supabase';
@@ -24,6 +26,7 @@ export function SavedPlansScreen({ savedPlans, onBack, onOpenPlanDetail, onPlans
           onPress: async () => {
             const { error } = await deleteSavedPlan(supabase, plan.id);
             if (error) { Alert.alert('删除失败', error.message); return; }
+            invalidateHubCache();
             onPlansChange(savedPlans.filter((p) => p.id !== plan.id));
           },
         },
@@ -92,7 +95,7 @@ export function SavedPlansScreen({ savedPlans, onBack, onOpenPlanDetail, onPlans
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: C.bg },
+  root: { flex: 1, backgroundColor: "transparent" },
   topBar: { flexDirection: 'row', alignItems: 'center', padding: 16 },
   backBtn: { paddingRight: 12 },
   backText: { fontSize: 16, fontWeight: '600', color: C.primary },
@@ -104,12 +107,12 @@ const styles = StyleSheet.create({
   dateGroup: { marginHorizontal: 16, marginBottom: 18 },
   dateLabel: { fontSize: 13, fontWeight: '700', color: C.primary, marginBottom: 8 },
   planRow: {
-    backgroundColor: C.card, borderRadius: 14, marginBottom: 8,
+    backgroundColor: C.card, borderRadius: 3, marginBottom: 8,
     borderWidth: 1, borderColor: C.border, flexDirection: 'row', alignItems: 'center',
   },
   planContent: { flex: 1, padding: 14, flexDirection: 'row', alignItems: 'center' },
   planIndex: {
-    width: 28, height: 28, borderRadius: 14, backgroundColor: C.border,
+    width: 28, height: 28, borderRadius: 3, backgroundColor: C.border,
     alignItems: 'center', justifyContent: 'center', marginRight: 10,
   },
   planIndexText: { fontSize: 13, fontWeight: '700', color: C.primary },

@@ -10,6 +10,7 @@ import type {
 
 export const initialNavigationState: AppNavigationState = {
   authedScreen: 'hub',
+  prevScreen: 'hub',
   totalUnread: 0,
   pendingChatMatchId: null,
   matchesMode: 'full',
@@ -17,6 +18,7 @@ export const initialNavigationState: AppNavigationState = {
   planDetailOrigin: 'savedPlans',
   footprintsProfileView: null,
   footprintsOpenCompose: false,
+  footprintsDraft: null,
   savedPlans: [],
   activePlanId: null,
   activePlan: null,
@@ -32,7 +34,7 @@ export type NavigationAction =
   | { type: 'setTodayRouteOrigin'; origin: TodayRouteOrigin }
   | { type: 'setPlanDetailOrigin'; origin: PlanDetailOrigin }
   | { type: 'setFootprintsProfileView'; view: FootprintsProfileView }
-  | { type: 'openFootprintsCompose' }
+  | { type: 'openFootprintsCompose'; draft?: string }
   | { type: 'consumeFootprintsCompose' }
   | { type: 'setSavedPlans'; plans: SavedPlan[] }
   | { type: 'setActivePlanId'; id: string | null }
@@ -56,7 +58,7 @@ export function navigationReducer(
 ): AppNavigationState {
   switch (action.type) {
     case 'navigate':
-      return { ...state, authedScreen: action.screen };
+      return { ...state, prevScreen: state.authedScreen, authedScreen: action.screen };
     case 'setTotalUnread':
       // 数值不变时返回同一 state，避免 MatchesScreen 等子组件因 dispatch 反复重渲染
       // 与「内联 onUnreadChange 引用每帧都变」叠加造成死循环卡死。
@@ -72,9 +74,9 @@ export function navigationReducer(
     case 'setFootprintsProfileView':
       return { ...state, footprintsProfileView: action.view };
     case 'openFootprintsCompose':
-      return { ...state, authedScreen: 'footprints', footprintsProfileView: null, footprintsOpenCompose: true };
+      return { ...state, prevScreen: state.authedScreen, authedScreen: 'footprints', footprintsProfileView: null, footprintsOpenCompose: true, footprintsDraft: action.draft || null };
     case 'consumeFootprintsCompose':
-      return { ...state, footprintsOpenCompose: false };
+      return { ...state, footprintsOpenCompose: false, footprintsDraft: null };
     case 'setSavedPlans':
       return { ...state, savedPlans: action.plans };
     case 'setActivePlanId':
@@ -84,6 +86,7 @@ export function navigationReducer(
     case 'openPlanDetail': {
       const next: AppNavigationState = {
         ...state,
+        prevScreen: state.authedScreen,
         activePlanId: action.planId,
         planDetailOrigin: action.origin,
         authedScreen: 'planDetail',
@@ -94,6 +97,7 @@ export function navigationReducer(
     case 'enterTodayRoute':
       return {
         ...state,
+        prevScreen: state.authedScreen,
         activePlan: action.plan,
         todayRouteOrigin: action.origin,
         authedScreen: 'todayRoute',
@@ -101,6 +105,7 @@ export function navigationReducer(
     case 'openMatches':
       return {
         ...state,
+        prevScreen: state.authedScreen,
         matchesMode: action.mode,
         pendingChatMatchId: action.matchId ?? null,
         authedScreen: 'matches',

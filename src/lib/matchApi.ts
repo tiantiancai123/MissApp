@@ -1,5 +1,7 @@
+import { loadChatPage } from "./chatPages";
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { loadProfiles, type Profile } from './profileApi';
+import { getLocalDayRange } from './localDay';
 
 export type MatchUserSettings = {
   match_id: string;
@@ -106,7 +108,10 @@ export async function triggerMatching(
     newlyCreated: [], reunited: [], insertErrors: [],
   };
 
-  const { data, error } = await supabase.rpc('rpc_trigger_match', { p_today: today });
+  // today 是**本地**日历日（getLocalDay）；同时把本地 0 点（带时区）传给服务端，
+  // 否则 SQL 里 'YYYY-MM-DD'::timestamptz 会被当成 UTC 0 点，国内 00:00–08:00 匹配错日。
+  const { start: dayStart } = getLocalDayRange(today);
+  const { data, error } = await supabase.rpc('rpc_trigger_match', { p_today: today, p_day_start: dayStart });
   if (error) {
     console.warn('[match] rpc_trigger_match 失败', error);
     return { ...empty, insertErrors: [error.message || '调用失败'] };
@@ -151,37 +156,17 @@ export async function loadMyMatches(
   const visibleRows = allRows;
   if (!visibleRows.length) return { matches: [], error: null };
 
-  const visibleMatchIds = visibleRows.map((m) => m.id);
-  const settingsRes = await supabase
-    .from('match_user_settings')
-    .select('*')
-    .eq('user_id', userId)
-    .in('match_id', visibleMatchIds);
+  const visibleData = visibleRows;
+  const matchIds = visibleData.map((m) => m.id);
+  const otherIds = visibleData.map((m) => m.user_a === userId ? m.user_b : m.user_a);
+  // These depend only on the match IDs: run together instead of adding three round trips.
+  const [settingsRes, { lastMsgMap, unreadMap }, profileMap] = await Promise.all([
+    supabase.from('match_user_settings').select('*').eq('user_id', userId).in('match_id', matchIds),
+    loadMatchOverview(supabase, userId, matchIds),
+    loadProfiles(supabase, [...new Set(otherIds)]),
+  ]);
   const settingsMap: Record<string, MatchUserSettings> = {};
   for (const row of (settingsRes.data || []) as MatchUserSettings[]) settingsMap[row.match_id] = row;
-
-  const visibleData = visibleRows;
-
-  // 并行查 last_read_at 和 最近消息
-  const matchIds = visibleData.map((m) => m.id);
-  const [readsRes, msgsRes] = await Promise.all([
-    supabase.from('match_reads').select('match_id, last_read_at').eq('user_id', userId).in('match_id', matchIds),
-    supabase.from('messages').select('match_id, sender_id, body, created_at').in('match_id', matchIds).order('created_at', { ascending: false }),
-  ]);
-  const lastReadMap: Record<string, string> = {};
-  for (const r of readsRes.data || []) lastReadMap[r.match_id] = r.last_read_at;
-
-  const lastMsgMap: Record<string, { body: string; created_at: string; sender_id: string }> = {};
-  const unreadMap: Record<string, number> = {};
-  for (const m of msgsRes.data || []) {
-    if (!lastMsgMap[m.match_id]) lastMsgMap[m.match_id] = { body: m.body, created_at: m.created_at, sender_id: m.sender_id };
-    if (m.sender_id !== userId) {
-      const lastRead = lastReadMap[m.match_id];
-      if (!lastRead || new Date(m.created_at) > new Date(lastRead)) {
-        unreadMap[m.match_id] = (unreadMap[m.match_id] || 0) + 1;
-      }
-    }
-  }
 
   const data = visibleData.filter((m) => {
     const settings = settingsMap[m.id];
@@ -190,9 +175,6 @@ export async function loadMyMatches(
     return latest ? new Date(latest) > new Date(settings.deleted_at) : false;
   });
   if (!data.length) return { matches: [], error: null };
-
-  const otherIds = data.map((m) => (m.user_a === userId ? m.user_b : m.user_a));
-  const profileMap = await loadProfiles(supabase, [...new Set(otherIds)]);
 
   const matches: Match[] = data.map((m) => {
     const otherId = m.user_a === userId ? m.user_b : m.user_a;
@@ -214,6 +196,66 @@ export async function loadMyMatches(
   });
 
   return { matches, error: null };
+}
+
+type LastMessage = { body: string; created_at: string; sender_id: string };
+
+/**
+ * 「最后一条消息 + 未读数」聚合。
+ *
+ * v2：`rpc_match_overview()` 一次 RTT，服务端 DISTINCT ON (match_id) 取最后一条、
+ *     按 match_reads 统计未读，返回行数 = match 数，流量和 match 数线性相关。
+ * v1（fallback）：客户端拉 messages 聚合。只在 RPC 不存在时使用，并加 limit 兜底——
+ *     Supabase 默认单次最多 1000 行，老做法在聊天量大时会被静默截断导致未读数错。
+ */
+async function loadMatchOverview(
+  supabase: SupabaseClient,
+  userId: string,
+  matchIds: string[],
+): Promise<{ lastMsgMap: Record<string, LastMessage>; unreadMap: Record<string, number> }> {
+  const lastMsgMap: Record<string, LastMessage> = {};
+  const unreadMap: Record<string, number> = {};
+  if (!matchIds.length) return { lastMsgMap, unreadMap };
+
+  const idSet = new Set(matchIds);
+  const rpc = await supabase.rpc('rpc_match_overview');
+  if (!rpc.error && Array.isArray(rpc.data)) {
+    for (const row of rpc.data as Array<{
+      match_id: string; last_body: string | null; last_sender_id: string | null;
+      last_created_at: string | null; unread: number | string | null;
+    }>) {
+      if (!idSet.has(row.match_id)) continue;
+      if (row.last_body != null && row.last_created_at && row.last_sender_id) {
+        lastMsgMap[row.match_id] = { body: row.last_body, created_at: row.last_created_at, sender_id: row.last_sender_id };
+      }
+      const n = Number(row.unread) || 0;
+      if (n > 0) unreadMap[row.match_id] = n;
+    }
+    return { lastMsgMap, unreadMap };
+  }
+  console.warn('[match] rpc_match_overview 不可用，退回客户端聚合', rpc.error?.message);
+
+  const [readsRes, msgsRes] = await Promise.all([
+    supabase.from('match_reads').select('match_id, last_read_at').eq('user_id', userId).in('match_id', matchIds),
+    supabase
+      .from('messages')
+      .select('match_id, sender_id, body, created_at')
+      .in('match_id', matchIds)
+      .order('created_at', { ascending: false })
+      .limit(1000),
+  ]);
+  const lastReadMap: Record<string, string> = {};
+  for (const r of readsRes.data || []) lastReadMap[r.match_id] = r.last_read_at;
+  for (const m of msgsRes.data || []) {
+    if (!lastMsgMap[m.match_id]) lastMsgMap[m.match_id] = { body: m.body, created_at: m.created_at, sender_id: m.sender_id };
+    if (m.sender_id !== userId) {
+      const lastRead = lastReadMap[m.match_id];
+      if (!lastRead || new Date(m.created_at) > new Date(lastRead)) {
+        unreadMap[m.match_id] = (unreadMap[m.match_id] || 0) + 1;
+      }
+    }
+  }
+  return { lastMsgMap, unreadMap };
 }
 
 /**
@@ -315,44 +357,9 @@ export async function loadMessages(
   supabase: SupabaseClient,
   matchId: string,
 ): Promise<{ messages: Message[]; error: Error | null }> {
-  const { data: rpcRows, error: rpcErr } = await supabase
-    .rpc('rpc_load_messages', { p_match_id: matchId });
+  try { return { messages: await loadChatPage(supabase,"friend",matchId), error: null }; }
+  catch (error) { return { messages: [], error: error as Error }; }
 
-  // RPC 可用（包括返回空数组）→ 直接用 RPC 结果
-  if (!rpcErr && Array.isArray(rpcRows)) {
-    return {
-      messages: rpcRows.map((r) => ({
-        id: r.id,
-        match_id: r.match_id,
-        sender_id: r.sender_id,
-        sender_name: r.sender_name || '用户',
-        sender_avatar: r.sender_avatar || null,
-        body: r.body,
-        created_at: r.created_at,
-      })) as Message[],
-      error: null,
-    };
-  }
-
-  // ----- 兼容老服务端：RPC 不存在时退回客户端 join
-  const { data, error } = await supabase
-    .from('messages')
-    .select('*')
-    .eq('match_id', matchId)
-    .order('created_at', { ascending: true });
-  if (error) return { messages: [], error };
-
-  const senderIds = [...new Set((data || []).map((m) => m.sender_id))];
-  const profileMap = await loadProfiles(supabase, senderIds);
-
-  return {
-    messages: (data || []).map((m) => ({
-      ...m,
-      sender_name: profileMap[m.sender_id]?.user_name || '用户',
-      sender_avatar: profileMap[m.sender_id]?.avatar_url || null,
-    })),
-    error: null,
-  };
 }
 
 /**

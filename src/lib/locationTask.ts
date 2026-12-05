@@ -1,3 +1,4 @@
+import { requestLocationPermission } from '../privacy/permissions';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -33,12 +34,45 @@ export type PendingCheckin = {
   timestamp: number;
 };
 
-/** 读取待处理打卡（App 打开时消费） */
-export async function consumePendingCheckins(): Promise<PendingCheckin[]> {
-  const raw = await AsyncStorage.getItem(PENDING_CHECKINS_KEY);
-  if (!raw) return [];
-  await AsyncStorage.removeItem(PENDING_CHECKINS_KEY);
-  return JSON.parse(raw) as PendingCheckin[];
+/**
+ * 读取待处理打卡队列（**不删除**）。
+ *
+ * 调用方应逐条 insert 成功后再调 removePendingCheckin 从队列移除；
+ * 旧实现"先 removeItem 再返回"会在离线 / RLS 失败时把后台 30 分钟停留打卡
+ * 与到点自动打卡直接丢掉。
+ */
+export async function readPendingCheckins(): Promise<PendingCheckin[]> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_CHECKINS_KEY);
+    if (!raw) return [];
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? (list as PendingCheckin[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 两条待处理打卡是否是同一条（队列项没有 id，用 时间戳 + 坐标 + 计划地点 识别） */
+function samePending(a: PendingCheckin, b: PendingCheckin): boolean {
+  return (
+    a.timestamp === b.timestamp &&
+    a.lat === b.lat &&
+    a.lng === b.lng &&
+    (a.plan_location_id ?? null) === (b.plan_location_id ?? null) &&
+    a.checkin_type === b.checkin_type
+  );
+}
+
+/** 从队列移除一条（已成功同步到服务端，或已确认为重复项） */
+export async function removePendingCheckin(item: PendingCheckin): Promise<void> {
+  const list = await readPendingCheckins();
+  const next = list.filter((p) => !samePending(p, item));
+  if (next.length === list.length) return;
+  if (next.length === 0) {
+    await AsyncStorage.removeItem(PENDING_CHECKINS_KEY);
+  } else {
+    await AsyncStorage.setItem(PENDING_CHECKINS_KEY, JSON.stringify(next));
+  }
 }
 
 /** 添加一个待处理打卡 */
@@ -127,25 +161,8 @@ TaskManager.defineTask(LOCATION_TASK, async ({ data, error }: any) => {
 
 /** 请求并启动后台定位 */
 export async function startBackgroundLocation(): Promise<boolean> {
-  const { status: fg } = await Location.requestForegroundPermissionsAsync();
-  if (fg !== 'granted') return false;
-  const { status: bg } = await Location.requestBackgroundPermissionsAsync();
-  if (bg !== 'granted') return false;
-
-  const isRunning = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK).catch(() => false);
-  if (!isRunning) {
-    await Location.startLocationUpdatesAsync(LOCATION_TASK, {
-      accuracy: Location.Accuracy.Balanced,
-      timeInterval: 3 * 60 * 1000, // 每3分钟更新一次
-      distanceInterval: 100,        // 或移动100m更新
-      showsBackgroundLocationIndicator: true,
-      foregroundService: {
-        notificationTitle: '一个人的周末',
-        notificationBody: '正在追踪今日路线，打卡你到过的地方 🌸',
-      },
-    });
-  }
-  return true;
+  // 首发版不申请后台位置，使用手动打卡。
+  return false;
 }
 
 /** 停止后台定位 */
@@ -346,6 +363,8 @@ async function waitFirstFix(maxWaitMs: number): Promise<{ lat: number; lng: numb
  * 调 getCurrentPosition({ forceRefresh: true }) 强制跳过缓存（如用户点"重试定位"按钮）。
  */
 export async function getCurrentPosition(opts?: { forceRefresh?: boolean }): Promise<{ lat: number; lng: number } | null> {
+  const permission = await requestLocationPermission();
+  if (!permission.granted) { await clearLocationCache(); return null; }
   const cached = await readCache();
   if (!opts?.forceRefresh && cached && Date.now() - cached.savedAt < CACHE_TTL_MS) {
     logDebug('loc:cache:fast-hit', {
@@ -386,8 +405,9 @@ export async function getCurrentPosition(opts?: { forceRefresh?: boolean }): Pro
 async function raceForFreshPosition(): Promise<{ lat: number; lng: number } | null> {
   const t0 = Date.now();
 
-  const perm = await Location.requestForegroundPermissionsAsync().catch(() => ({ status: 'denied' as const }));
+  const perm = await requestLocationPermission().catch(() => ({ status: 'denied' as const }));
   logDebug('loc:perm', perm.status);
+  if (perm.status !== 'granted') return null;
 
   const svcOn = await Location.hasServicesEnabledAsync().catch(() => true);
   logDebug('loc:svc', svcOn ? 'on' : 'off');

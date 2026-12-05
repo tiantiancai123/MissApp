@@ -1,13 +1,15 @@
 {
   "expo": {
-    "name": "missed-encounters-starter",
+    "name": "Miss",
     "slug": "missed-encounters-starter",
-    "version": "1.0.0",
+    "version": "1.5.0",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "splash": {
+      "image": "./assets/splash.png",
       "resizeMode": "contain",
-      "backgroundColor": "#FFF1F5"
+      "backgroundColor": "#FCF8F4"
     },
     "assetBundlePatterns": [
       "**/*"
@@ -17,31 +19,46 @@
       "bundleIdentifier": "com.danney.soloweekend",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
-        "NSLocationWhenInUseUsageDescription": "用于追踪你今日的出游路线，自动打卡到过的地方。",
-        "NSLocationAlwaysAndWhenInUseUsageDescription": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。",
-        "NSLocationAlwaysUsageDescription": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。",
-        "NSPhotoLibraryUsageDescription": "用于上传头像和发布今日动态图片。",
-        "NSCameraUsageDescription": "用于拍摄并发布今日动态图片或更换头像。"
+        "NSLocationWhenInUseUsageDescription": "仅在你主动定位时用于选择出发地、附近搜索和打卡，拒绝后仍可查看已有行程。",
+        "NSPhotoLibraryUsageDescription": "用于上传头像和发布今日动态图片。"
       }
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#FFF1F5"
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#FFF3E6"
       },
       "package": "com.danney.soloweekend",
+      "usesCleartextTraffic": false,
       "permissions": [
         "ACCESS_COARSE_LOCATION",
-        "ACCESS_FINE_LOCATION",
-        "ACCESS_BACKGROUND_LOCATION",
-        "FOREGROUND_SERVICE",
-        "FOREGROUND_SERVICE_LOCATION"
-      ]
+        "ACCESS_FINE_LOCATION"
+      ],
+      "blockedPermissions": [
+        "android.permission.ACCESS_BACKGROUND_LOCATION",
+        "android.permission.ACTIVITY_RECOGNITION",
+        "android.permission.CAMERA",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_LOCATION",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.READ_CONTACTS",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE",
+        "com.google.android.gms.permission.ACTIVITY_RECOGNITION",
+        "com.google.android.providers.gsf.permission.READ_GSERVICES"
+      ],
+      "versionCode": 13
     },
     "plugins": [
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "后台追踪你今日出游路线，在你到达计划地点时自动打卡。"
+          "locationWhenInUsePermission": "仅在你主动定位时用于选择出发地、附近搜索和打卡，拒绝后仍可查看已有行程。"
         }
       ]
     ],
@@ -49,6 +66,9 @@
       "eas": {
         "projectId": "bd98a32a-5cae-4453-bbbd-15a09845d377"
       }
+    },
+    "updates": {
+      "enabled": false
     }
   }
 }

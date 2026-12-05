@@ -44,6 +44,12 @@ git commit -m "chore: baseline migration from remote"
   - `rpc_trigger_match`：今日匹配（替代客户端 O(N×M) 算法）
   - `rpc_total_unread`：未读总数（替代客户端 join+count）
   - `rpc_match_timeline`：共同足迹（替代客户端聚合）
+- `20261015120000_p0_checkins_privacy_and_rpcs.sql`
+  - `checkins` SELECT 策略收紧为只读自己的行（原 `USING (true)` 会泄露全站坐标）
+  - `rpc_user_recent_places`：个人主页「近 7 天足迹」，SECURITY DEFINER，只回地名不回坐标，尊重隐身/拉黑
+  - `rpc_trigger_match(p_today, p_day_start)`：新增本地时区日起点参数（旧单参签名已 DROP），匹配排除拉黑关系
+  - `rpc_match_overview`：每个 match 的最后一条消息 + 未读数（替代客户端拉全量 messages）
+  - `rpc_distinct_places_since`：本月去重地点数（服务端网格去重）
 
 注意：根目录的 `supabase_rpc_match.sql` 是同一份 SQL 的"快速参考副本"。
 **真正的权威源**是这里的 migrations 文件，以后改 SQL 请改这里。

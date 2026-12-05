@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Animated, AppState, Easing, Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../components/Paper";
 import { type SavedPlan } from '../lib/plansApi';
 import { getHubCache, getStaleHubCache, prewarmHub } from '../lib/hubCache';
+import { BloomArt } from '../components/BloomArt';
+import Feather from '@expo/vector-icons/Feather';
 import { C } from '../lib/theme';
 
 const ENCOURAGEMENTS = [
-  '今天出去走走吧，待着的时间都浪费了。',
-  '快去享受世界。',
+  '慢慢来，今天也有属于你的小美好。',
+  '给自己留一点时间，去看看喜欢的风景。',
   '出门晒晒太阳，心情会亮一点。',
-  '别辜负好天气，哪怕只走十分钟。',
+  '走十分钟也好，按自己的节奏就好。',
   '你今天的小冒险，会变成明天的好回忆。',
   '今天是适合发呆和散步的一天。',
   '走走停停，遇见才有故事。',
@@ -91,14 +94,19 @@ export function HubScreen(props: Props) {
    * 刷新数据。统一走全局 hubCache.prewarmHub —— 多次调用会被合并去重，
    * 跑完后用缓存结果一次性 setState（4 个查询并行，其实最多比单个独立 loading 慢 50ms 没问题）。
    */
+  /** 最近一次刷新失败（网络 / RLS 报错）：有旧数据就继续显示旧数据 + 一行"刷新失败"提示 */
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+
   const refresh = useCallback(async () => {
-    const fresh = await prewarmHub(userId, { force: true });
+    const { data: fresh, error } = await prewarmHub(userId);
     if (fresh) {
       setTodayPlan(fresh.todayPlan);
       setTodayCheckedCount(fresh.todayCheckedCount);
       setMonthlyVisits(fresh.monthlyVisits);
       onTotalUnreadChangeRef.current(fresh.totalUnread);
     }
+    setRefreshError(error ? (error.message || '刷新失败') : null);
+    // 失败且完全没有旧数据：也结束骨架态，但卡片会显示"刷新失败"而不是"今天还没有计划"
     setPlanLoaded(true);
     setExtrasLoaded(true);
   }, [userId]);
@@ -112,10 +120,29 @@ export function HubScreen(props: Props) {
     refresh();
   }, [refresh, userId]);
 
-  // 30 秒轮询
+  // 轮询：拉长到 60 秒，且只在 App 处于前台时跑；回到前台时立刻刷一次
   useEffect(() => {
-    const id = setInterval(() => { refresh(); }, 30_000);
-    return () => clearInterval(id);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (timer) return;
+      timer = setInterval(() => { refresh(); }, 60_000);
+    };
+    const stop = () => {
+      if (timer) { clearInterval(timer); timer = null; }
+    };
+    if (AppState.currentState === 'active') start();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        refresh();
+        start();
+      } else {
+        stop();
+      }
+    });
+    return () => {
+      stop();
+      sub.remove();
+    };
   }, [refresh]);
 
   const todayCard = useMemo(() => {
@@ -169,26 +196,55 @@ export function HubScreen(props: Props) {
         </Pressable>
       );
     }
+    if (refreshError) {
+      // 没有任何可用数据且刷新失败：明确告诉用户是"没加载出来"，而不是"没有计划"
+      return (
+        <Pressable
+          onPress={() => { refresh(); }}
+          style={({ pressed }) => [styles.overviewCardPrimary, pressed && styles.pressed]}
+        >
+          <Text style={styles.overviewCardTitlePrimary}>⚠️ 今日总览刷新失败</Text>
+          <Text style={styles.overviewCardSubPrimary}>请检查网络后点击重试</Text>
+        </Pressable>
+      );
+    }
     return (
       <Pressable
         onPress={onOpenDayPlan}
         style={({ pressed }) => [styles.overviewCardPrimary, pressed && styles.pressed]}
       >
-        <Text style={styles.overviewCardTitlePrimary}>✨ 今天还没有计划</Text>
-        <Text style={styles.overviewCardSubPrimary}>给自己安排一份小出游 →</Text>
+        <Text style={styles.overviewCardTitlePrimary}>把今天，过成喜欢的样子</Text>
+        <Text style={styles.overviewCardSubPrimary}>从一份轻松的小出游开始  →</Text>
       </Pressable>
     );
-  }, [planLoaded, shimmerOpacity, todayPlan, todayCheckedCount, onOpenTodayRoute, onOpenTodayDone, onOpenPlanDetail, onOpenDayPlan]);
+  }, [planLoaded, shimmerOpacity, todayPlan, todayCheckedCount, refreshError, refresh, onOpenTodayRoute, onOpenTodayDone, onOpenPlanDetail, onOpenDayPlan]);
 
   return (
     <>
       <View style={styles.headerWrap}>
-        <Text style={styles.cardTitle}>出游</Text>
+        <View>
+          <Text style={styles.eyebrow}>MISS · 日常里的小美好</Text>
+          <Text style={styles.cardTitle}>和美好，不期而遇</Text>
+        </View>
+        <Pressable accessibilityRole="button" accessibilityLabel="打开个人主页" onPress={onOpenMy} style={styles.avatarEntry}>
+          <Feather name="user" size={21} color={C.primary} />
+        </Pressable>
       </View>
-      <Text style={styles.cardSubtitle}>今日出游计划、路线和灵感都在这里</Text>
+      <View style={styles.welcome}>
+        <View style={styles.welcomeCopy}>
+          <Text style={styles.welcomeTitle}>出门走走，{ '\n' }让心情透透气。</Text>
+          <Text style={styles.cardSubtitle}>一段散步，一次相遇，{ '\n' }收藏生活里温柔的瞬间。</Text>
+        </View>
+        <BloomArt small />
+      </View>
 
       {/* === 今日总览 === */}
       <Text style={styles.sectionLabel}>今日总览</Text>
+      {refreshError && (todayPlan || todayCheckedCount > 0 || monthlyVisits > 0) ? (
+        <Text style={styles.refreshErrorText} accessibilityLiveRegion="polite">
+          ⚠️ 刷新失败，显示的是上次的数据
+        </Text>
+      ) : null}
       <View style={styles.overviewWrap}>
         {todayCard}
 
@@ -205,7 +261,7 @@ export function HubScreen(props: Props) {
                 </Text>
               </View>
             </View>
-            <Text style={styles.overviewCardSubAccent}>有人在等你回复</Text>
+            <Text style={styles.overviewCardSubAccent}>有新的问候，空闲时来看看吧</Text>
           </Pressable>
         )}
 
@@ -213,37 +269,41 @@ export function HubScreen(props: Props) {
           onPress={onOpenFootprints}
           style={({ pressed }) => [styles.overviewCardMuted, pressed && styles.pressed]}
         >
-          <Text style={styles.overviewCardTitleMuted}>🌟 本月足迹</Text>
+          <Text style={styles.overviewCardTitleMuted}>本月的小小足迹</Text>
           <Text style={styles.overviewCardSubMuted}>
             {!extrasLoaded
               ? '加载中...'
               : monthlyVisits > 0
                 ? `已经去过 ${monthlyVisits} 个不同的地方`
-                : '本月还没去过任何地方，今天出门看看？'}
+                : '第一段美好回忆，等你慢慢开启'}
           </Text>
         </Pressable>
       </View>
 
       {/* === 出游入口 === */}
-      <Text style={styles.sectionLabel}>出游工具</Text>
+      <Text style={styles.sectionLabel}>给出游一点灵感</Text>
       <View style={styles.moreBar}>
         <Pressable
           onPress={onOpenDayPlan}
           style={({ pressed }) => [styles.smBtn, pressed && styles.pressed]}
         >
-          <Text style={styles.smBtnText}>🧭 重新生成计划</Text>
+          <View style={[styles.toolIcon, { backgroundColor: C.primaryBg }]}><Feather name="compass" size={22} color={C.primary} /></View>
+          <Text style={styles.smBtnText}>出游灵感</Text>
+          <Text style={styles.toolHint}>安排喜欢的一天 ↗</Text>
         </Pressable>
         <Pressable
           onPress={onOpenSavedPlans}
           style={({ pressed }) => [styles.smBtn, pressed && styles.pressed]}
         >
-          <Text style={styles.smBtnText}>🗂 我的路线计划</Text>
+          <View style={[styles.toolIcon, { backgroundColor: C.sage }]}><Feather name="bookmark" size={22} color={C.success} /></View>
+          <Text style={styles.smBtnText}>我的路线</Text>
+          <Text style={styles.toolHint}>收藏下次的小期待 ↗</Text>
         </Pressable>
       </View>
 
       {/* === 今日一句鼓励 === */}
       <View style={styles.encouragementBubble} accessibilityLiveRegion="polite">
-        <Text style={styles.encouragementLabel}>💬 今日一句</Text>
+        <Text style={styles.encouragementLabel}>写给今天的你</Text>
         <Text style={styles.encouragementText}>{encouragement}</Text>
         <Pressable
           onPress={() => setEncouragement(ENCOURAGEMENTS[Math.floor(Math.random() * ENCOURAGEMENTS.length)])}
@@ -257,43 +317,50 @@ export function HubScreen(props: Props) {
 }
 
 const styles = StyleSheet.create({
+  eyebrow: { fontSize: 10, letterSpacing: 2, color: C.primary, marginBottom: 10, fontWeight: '600' },
+  welcome: { flexDirection: 'row', alignItems: 'center', marginBottom: 24, paddingVertical: 10 },
+  welcomeCopy: { flex: 1 },
+  welcomeTitle: { fontSize: 24, lineHeight: 35, color: C.text, fontWeight: '600' },
+  toolIcon: { width: 44, height: 44, borderRadius: 15, alignItems: 'center', justifyContent: 'center', marginBottom: 16 },
+  toolHint: { fontSize: 11, color: C.muted, marginTop: 8, lineHeight: 17 },
   headerWrap: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 },
-  settingsBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 14, borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg },
+  settingsBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 3, borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg },
   settingsBtnText: { color: C.muted, fontSize: 13, fontWeight: '600' },
   soulLabel: { color: C.primary, fontSize: 13, fontWeight: '900', letterSpacing: 0.5 },
-  avatarEntry: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', backgroundColor: C.primary },
+  avatarEntry: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', backgroundColor: C.primaryBg },
   avatarEntryText: { color: '#fff', fontSize: 15, fontWeight: '900' },
   flowerHeader: { flex: 1, alignItems: 'center' },
   flowerHeaderText: { fontSize: 16, color: C.primary, letterSpacing: 4 },
-  cardTitle: { fontSize: 30, fontWeight: '900', color: C.text, marginTop: 2 },
-  cardSubtitle: { fontSize: 13, color: C.muted, marginTop: 4, marginBottom: 16 },
-  sectionLabel: { fontSize: 13, fontWeight: '700', color: C.muted, marginBottom: 10, marginTop: 4 },
+  cardTitle: { fontSize: 22, fontWeight: '600', color: C.text, marginTop: 2 },
+  cardSubtitle: { fontSize: 13, lineHeight: 23, color: C.muted, marginTop: 12 },
+  sectionLabel: { fontSize: 15, fontWeight: '600', color: C.text, marginBottom: 14, marginTop: 4 },
+  refreshErrorText: { fontSize: 12, color: C.danger, marginBottom: 8 },
   overviewWrap: { gap: 12, marginBottom: 22 },
-  overviewCardPrimary: { backgroundColor: C.primary, borderRadius: 16, paddingVertical: 18, paddingHorizontal: 18, shadowColor: C.primary, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.18, shadowRadius: 8, elevation: 3 },
+  overviewCardPrimary: { backgroundColor: C.primary, borderRadius: 3, paddingVertical: 26, paddingHorizontal: 22, shadowColor: C.primary, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.18, shadowRadius: 8, elevation: 3 },
   overviewCardSkeleton: { paddingVertical: 22 },
   skeletonLoadingText: { color: 'rgba(255,255,255,0.95)', fontSize: 13, fontWeight: '700', marginBottom: 8 },
   skeletonLineWide: { height: 14, borderRadius: 7, backgroundColor: 'rgba(255,255,255,0.4)', width: '60%', marginTop: 10, marginBottom: 12 },
   skeletonLineNarrow: { height: 10, borderRadius: 5, backgroundColor: 'rgba(255,255,255,0.3)', width: '45%', marginTop: 12 },
   overviewCardTitlePrimary: { color: '#fff', fontSize: 16, fontWeight: '700', marginBottom: 8 },
-  overviewCardSubPrimary: { color: '#FFE4F1', fontSize: 13, marginTop: 6 },
+  overviewCardSubPrimary: { color: '#FFF1F4', fontSize: 13, lineHeight: 21, marginTop: 6 },
   progressBarOuter: { height: 6, backgroundColor: 'rgba(255,255,255,0.25)', borderRadius: 3, overflow: 'hidden', marginTop: 4 },
   progressBarInner: { height: '100%', backgroundColor: '#fff', borderRadius: 3 },
-  overviewCardAccent: { backgroundColor: '#FFF0F6', borderRadius: 14, paddingVertical: 14, paddingHorizontal: 16, borderWidth: 1, borderColor: C.border },
+  overviewCardAccent: { backgroundColor: C.primaryBg, borderRadius: 3, paddingVertical: 14, paddingHorizontal: 16, borderWidth: 1, borderColor: C.border },
   overviewCardTitleAccent: { color: C.primary, fontSize: 15, fontWeight: '700' },
   overviewCardSubAccent: { color: C.muted, fontSize: 13, marginTop: 4 },
-  overviewCardMuted: { backgroundColor: C.inputBg, borderRadius: 14, paddingVertical: 14, paddingHorizontal: 16, borderWidth: 1, borderColor: C.border },
+  overviewCardMuted: { backgroundColor: C.sage, borderRadius: 3, paddingVertical: 14, paddingHorizontal: 16, borderWidth: 1, borderColor: C.border },
   overviewCardTitleMuted: { color: C.text, fontSize: 15, fontWeight: '700' },
   overviewCardSubMuted: { color: C.muted, fontSize: 13, marginTop: 4 },
   overviewCardRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   unreadBadge: { minWidth: 22, height: 22, borderRadius: 11, paddingHorizontal: 7, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' },
   unreadBadgeText: { color: '#fff', fontSize: 11, fontWeight: '800' },
-  moreBar: { gap: 10, marginBottom: 20 },
-  smBtn: { borderRadius: 12, paddingVertical: 12, paddingHorizontal: 14, borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg },
+  moreBar: { flexDirection: 'row', gap: 12, marginBottom: 20 },
+  smBtn: { flex: 1, borderRadius: 22, padding: 18, borderWidth: 1, borderColor: C.border, backgroundColor: C.card },
   smBtnRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   smBtnText: { color: C.text, fontSize: 14, fontWeight: '600' },
   smBtnDot: { minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' },
   smBtnDotText: { color: '#fff', fontSize: 11, fontWeight: '800' },
-  encouragementBubble: { backgroundColor: C.inputBg, borderRadius: 16, padding: 16, borderWidth: 1, borderColor: C.border },
+  encouragementBubble: { backgroundColor: C.peach, borderRadius: 22, padding: 22, marginBottom: 12 },
   encouragementLabel: { fontSize: 12, color: C.primary, fontWeight: '700', marginBottom: 6 },
   encouragementText: { fontSize: 15, color: C.text, lineHeight: 22 },
   encouragementRefresh: { alignSelf: 'flex-end', marginTop: 6, paddingHorizontal: 10, paddingVertical: 4 },

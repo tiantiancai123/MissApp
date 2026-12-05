@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Text } from "./Paper";
 import { Image } from './CachedImage';
 import { loadBlockedUsers, unblockUser, type BlockedUser } from '../lib/moderationApi';
 import { supabase } from '../lib/supabase';
@@ -116,7 +117,7 @@ export function BlockedUsersModal({ visible, userId, onClose }: Props) {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: 'rgba(15,23,42,0.28)', justifyContent: 'flex-end' },
-  card: { maxHeight: '78%', backgroundColor: C.card, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, paddingBottom: 28 },
+  card: { maxHeight: '78%', backgroundColor: C.modal, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, paddingBottom: 28 },
   headerRow: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, marginBottom: 14 },
   title: { fontSize: 18, fontWeight: '800', color: C.text },
   subtitle: { maxWidth: 260, marginTop: 4, fontSize: 12, color: C.muted, lineHeight: 18 },
@@ -124,19 +125,19 @@ const styles = StyleSheet.create({
   closeText: { fontSize: 18, color: C.muted, fontWeight: '800' },
   loadingBox: { alignItems: 'center', paddingVertical: 34, gap: 8 },
   loadingText: { fontSize: 12, color: C.muted },
-  emptyBox: { alignItems: 'center', paddingVertical: 34, backgroundColor: C.inputBg, borderRadius: 16, borderWidth: 1, borderColor: C.border },
+  emptyBox: { alignItems: 'center', paddingVertical: 34, backgroundColor: C.inputBg, borderRadius: 3, borderWidth: 1, borderColor: C.border },
   emptyIcon: { fontSize: 32, marginBottom: 8 },
   emptyTitle: { fontSize: 16, color: C.text, fontWeight: '800' },
   emptySub: { marginTop: 4, fontSize: 12, color: C.muted },
   list: { marginTop: 2 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#FCE7F3' },
-  avatar: { width: 46, height: 46, borderRadius: 23, backgroundColor: '#F3E8FF' },
-  avatarPlaceholder: { width: 46, height: 46, borderRadius: 23, backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center' },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.primaryLight },
+  avatar: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.primaryLight },
+  avatarPlaceholder: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.primaryLight, alignItems: 'center', justifyContent: 'center' },
   avatarText: { fontSize: 16, fontWeight: '800', color: C.primary },
   name: { fontSize: 15, fontWeight: '800', color: C.text },
   meta: { marginTop: 3, fontSize: 11, color: C.muted },
   bio: { marginTop: 3, fontSize: 12, color: C.muted },
-  unblockBtn: { borderRadius: 14, borderWidth: 1, borderColor: C.border, paddingHorizontal: 12, paddingVertical: 8, backgroundColor: C.inputBg, minWidth: 78, alignItems: 'center' },
+  unblockBtn: { borderRadius: 3, borderWidth: 1, borderColor: C.border, paddingHorizontal: 12, paddingVertical: 8, backgroundColor: C.inputBg, minWidth: 78, alignItems: 'center' },
   unblockText: { fontSize: 12, fontWeight: '800', color: C.primary },
   pressed: { opacity: 0.78 },
 });

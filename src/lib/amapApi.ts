@@ -192,7 +192,7 @@ export function buildMapHtml(params: {
       // 打卡地点（粉色）
       checkins.forEach(function(c, i) {
         path.push([c.lng, c.lat]);
-        var color = c.type === 'planned' ? '#DB2777' : '#F472B6';
+        var color = c.type === 'planned' ? '#3CBCB4' : '#A7E8E1';
         var marker = new AMap.Marker({
           map: map,
           position: [c.lng, c.lat],
@@ -205,7 +205,7 @@ export function buildMapHtml(params: {
 
       // 路线折线
       if (path.length > 1) {
-        new AMap.Polyline({ map: map, path: path, strokeColor: '#DB2777', strokeWeight: 3, strokeOpacity: 0.8, strokeDasharray: [10, 5] });
+        new AMap.Polyline({ map: map, path: path, strokeColor: '#3CBCB4', strokeWeight: 3, strokeOpacity: 0.8, strokeDasharray: [10, 5] });
       }
 
       if (checkins.length > 0) {

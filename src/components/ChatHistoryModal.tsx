@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Modal, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Text } from "./Paper";
 import type { Message } from '../lib/matchApi';
 import { C } from '../lib/theme';
 
@@ -29,7 +30,7 @@ export function ChatHistoryModal({ visible, messages, onClose }: Props) {
           <TextInput
             value={query}
             onChangeText={setQuery}
-            placeholder="搜索消息内容"
+            placeholder="搜索已加载消息内容"
             placeholderTextColor={C.muted}
             style={styles.input}
           />
@@ -51,13 +52,13 @@ export function ChatHistoryModal({ visible, messages, onClose }: Props) {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: 'rgba(0,0,0,0.35)', justifyContent: 'flex-end' },
-  card: { maxHeight: '78%', backgroundColor: C.card, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, paddingBottom: 28 },
+  card: { maxHeight: '78%', backgroundColor: C.modal, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, paddingBottom: 28 },
   headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
   title: { fontSize: 18, fontWeight: '800', color: C.text },
   close: { fontSize: 18, color: C.muted, fontWeight: '800' },
   input: { borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10, fontSize: 14, color: C.text },
   list: { marginTop: 12 },
-  item: { paddingVertical: 11, borderBottomWidth: 1, borderBottomColor: '#FCE7F3' },
+  item: { paddingVertical: 11, borderBottomWidth: 1, borderBottomColor: C.primaryLight },
   sender: { fontSize: 11, color: C.muted, fontWeight: '700' },
   body: { marginTop: 4, fontSize: 14, color: C.text, lineHeight: 20 },
   empty: { textAlign: 'center', color: C.muted, paddingVertical: 28, fontSize: 13 },

@@ -41,32 +41,11 @@ export async function loadMyPlans(
   supabase: SupabaseClient,
   userId: string,
 ): Promise<{ plans: SavedPlan[]; error: Error | null }> {
-  const { data: plans, error: pe } = await supabase
-    .from('saved_plans')
-    .select('*')
-    .eq('user_id', userId)
-    .order('plan_date', { ascending: false });
-  if (pe) return { plans: [], error: pe };
-  if (!plans?.length) return { plans: [], error: null };
-
-  const planIds = plans.map((p) => p.id);
-  const { data: locs, error: le } = await supabase
-    .from('plan_locations')
-    .select('*')
-    .in('plan_id', planIds)
-    .order('sort_order', { ascending: true });
-  if (le) return { plans: [], error: le };
-
-  const locsByPlan: Record<string, PlanLocation[]> = {};
-  for (const loc of locs || []) {
-    if (!locsByPlan[loc.plan_id]) locsByPlan[loc.plan_id] = [];
-    locsByPlan[loc.plan_id].push(loc as PlanLocation);
-  }
-
-  return {
-    plans: plans.map((p) => ({ ...p, locations: locsByPlan[p.id] || [] })),
-    error: null,
-  };
+  const {data,error} = await supabase.from('saved_plans')
+    .select('*,locations:plan_locations(*)').eq('user_id',userId)
+    .order('plan_date',{ascending:false});
+  if (error) return {plans:[],error};
+  return {plans:(data || []).map(p => ({...p,locations:(p.locations || []).sort((a: PlanLocation,b: PlanLocation) => a.sort_order-b.sort_order)})) as SavedPlan[],error:null};
 }
 
 /** 加载用户今日的计划（如果有多份返回最新一份）；没有今日计划则返回 null */

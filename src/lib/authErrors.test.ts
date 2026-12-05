@@ -36,12 +36,12 @@ describe('mapRegisterError', () => {
 });
 
 describe('ensureProfile', () => {
-  it('upserts profile row with expected payload', async () => {
+  it('creates a profile without overwriting an existing nickname', async () => {
     upsertMock.mockResolvedValueOnce({ error: null });
     const result = await ensureProfile('u-1', 'alice');
 
     expect(fromMock).toHaveBeenCalledWith('profiles');
-    expect(upsertMock).toHaveBeenCalledWith([{ id: 'u-1', user_name: 'alice' }], { onConflict: 'id' });
+    expect(upsertMock).toHaveBeenCalledWith([{ id: 'u-1', user_name: 'alice' }], { onConflict: 'id', ignoreDuplicates: true });
     expect(result.error).toBeNull();
   });
 });

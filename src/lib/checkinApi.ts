@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { getLocalDayRange } from './localDay';
 
 export type Checkin = {
   id: string;
@@ -48,15 +49,36 @@ export async function loadTodayCheckins(
   supabase: SupabaseClient,
   userId: string,
 ): Promise<{ checkins: Checkin[]; error: Error | null }> {
-  const today = new Date().toISOString().slice(0, 10);
+  // 本地日历日 [00:00, 次日 00:00)，带时区 → 服务端 timestamptz 比较不会错位
+  const { start, end } = getLocalDayRange();
   const { data, error } = await supabase
     .from('checkins')
     .select('*')
     .eq('user_id', userId)
-    .gte('checked_at', `${today}T00:00:00`)
-    .lte('checked_at', `${today}T23:59:59`)
+    .gte('checked_at', start)
+    .lt('checked_at', end)
     .order('checked_at', { ascending: true });
   return { checkins: (data as Checkin[]) || [], error: error as Error | null };
+}
+
+export type RecentPlace = { place_name: string; checked_at: string };
+
+/**
+ * 某用户近 N 天「计划地点」打卡的地点名 + 时间（不含坐标）。
+ * 走 SECURITY DEFINER RPC：服务端做隐身 / 屏蔽过滤；checkins 表本身只允许读自己的。
+ */
+export async function loadRecentPlacesForUser(
+  supabase: SupabaseClient,
+  targetUserId: string,
+  opts?: { days?: number; limit?: number },
+): Promise<{ places: RecentPlace[]; error: Error | null }> {
+  const { data, error } = await supabase.rpc('rpc_user_recent_places', {
+    p_user_id: targetUserId,
+    p_days: opts?.days ?? 7,
+    p_limit: opts?.limit ?? 20,
+  });
+  if (error) return { places: [], error: error as Error };
+  return { places: ((data || []) as RecentPlace[]), error: null };
 }
 
 export async function loadCheckinsByPlan(
@@ -71,26 +93,34 @@ export async function loadCheckinsByPlan(
   return { checkins: (data as Checkin[]) || [], error: error as Error | null };
 }
 
-/** 加载用户在指定时间起以来的去过地点数（distinct，按 500m 半径去重） */
+/**
+ * 用户自指定时间起去过的「不同地点」数。
+ *
+ * v2：走 rpc_distinct_places_since，服务端按 ~500m 网格去重，只回一个数字。
+ * v1 fallback：RPC 不存在（migration 未 push）时退回客户端下载 lat/lng 再去重。
+ */
 export async function loadCheckinsCountSince(
   supabase: SupabaseClient,
   userId: string,
   sinceISODate: string,
-): Promise<number> {
+): Promise<{ count: number; error: Error | null }> {
+  const rpc = await supabase.rpc('rpc_distinct_places_since', { p_since: sinceISODate });
+  if (!rpc.error) return { count: Number(rpc.data) || 0, error: null };
+
   const { data, error } = await supabase
     .from('checkins')
     .select('lat, lng')
     .eq('user_id', userId)
     .gte('checked_at', sinceISODate);
-  if (error || !data) return 0;
+  if (error) return { count: 0, error: error as Error };
   // 按 500m 半径去重，避免同一地点反复打卡时统计虚高
   const distinct: { lat: number; lng: number }[] = [];
-  for (const c of data as { lat: number; lng: number }[]) {
+  for (const c of (data || []) as { lat: number; lng: number }[]) {
     if (!distinct.some((d) => distanceMeters(d.lat, d.lng, c.lat, c.lng) < 500)) {
       distinct.push(c);
     }
   }
-  return distinct.length;
+  return { count: distinct.length, error: null };
 }
 
 export async function deleteCheckin(

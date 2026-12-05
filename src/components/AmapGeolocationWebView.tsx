@@ -52,26 +52,6 @@ function buildHtml(): string {
     send({ type: 'log', msg: 'js-err: ' + msg + ' @' + url + ':' + line });
   };
 
-  // 4. 网络可达性探测：能不能 fetch 到 webapi.amap.com 的资源
-  //    如果这步都失败，说明 WebView 网络/证书出问题，与 SDK 本身无关
-  setTimeout(function() {
-    try {
-      fetch('https://webapi.amap.com/maps?v=1.4.15&key=${AMAP_JS_KEY}', { method: 'GET' })
-        .then(function(r) {
-          send({ type: 'log', msg: 'fetch-probe ok status=' + r.status });
-          return r.text();
-        })
-        .then(function(t) {
-          send({ type: 'log', msg: 'fetch-probe body-len=' + (t ? t.length : 0) + ' head=' + (t ? t.slice(0, 80).replace(/\\n/g, ' ') : '') });
-        })
-        .catch(function(e) {
-          send({ type: 'log', msg: 'fetch-probe ERR ' + (e && e.message ? e.message : String(e)) });
-        });
-    } catch (e) {
-      send({ type: 'log', msg: 'fetch-probe ex ' + String(e) });
-    }
-  }, 500);
-
   // 挂在全局 window 上，供 injectJavaScript 调用
   window.doGeolocate = function() {
     try {
@@ -179,8 +159,9 @@ export function AmapGeolocationWebView() {
         javaScriptEnabled
         domStorageEnabled
         geolocationEnabled
-        originWhitelist={['*']}
-        mixedContentMode="always"
+        // 只允许 https 源：页面本身是 baseUrl 为 https://webapi.amap.com 的内联 HTML，
+        // SDK 与定位接口全部走 https，无需放开 http / 混合内容
+        originWhitelist={['https://*']}
         setSupportMultipleWindows={false}
         thirdPartyCookiesEnabled={false}
       />

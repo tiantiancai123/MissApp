@@ -1,18 +1,23 @@
+import { invalidateHubCache } from '../lib/hubCache';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   InteractionManager,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   StyleProp,
-  Text,
   TextInput,
   TextStyle,
   View,
-} from 'react-native';
+} from "react-native";
+import { Text } from "../components/Paper";
 import { supabase } from '../lib/supabase';
+import { getLocalDay } from '../lib/localDay';
+import { SHOW_DEBUG_UI } from '../lib/debugUi';
 import { loadPlanById, addLocationToPlan, removeLocationFromPlan, type SavedPlan, type PlanLocation } from '../lib/plansApi';
 import { searchNearby, searchPlaces, type AmapPoi } from '../lib/amapApi';
 import { getCurrentPosition, onLocationChange } from '../lib/locationTask';
@@ -122,7 +127,7 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
         // 有缓存：立即渲染，后台静默刷新 + 加载 checkins
         reload().catch(() => {});
         // 顺便从 hubCache 拿今日 checkins 填充 checkedLocIds（0 RTT）
-        const today = new Date().toISOString().slice(0, 10);
+        const today = getLocalDay();
         const staleCheckins = getStaleTodayCheckinsForCalendarDay(userId, today);
         if (staleCheckins) {
           setCheckedLocIds(new Set(staleCheckins.map((c) => c.plan_location_id).filter((id): id is string => id != null)));
@@ -134,7 +139,7 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
           setLoading(false);
         })();
       }
-      fetchPos();
+      // 位置仅由用户点击定位按钮时请求。
     });
 
     // 跨城检测：后台静默校验如果发现城市变了，自动刷新坐标 + 清除已加载的 POI
@@ -199,14 +204,14 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
       sort_order: plan.locations.length,
     });
     if (error) Alert.alert('添加失败', error.message);
-    else await reload();
+    else { invalidateHubCache(); await reload(); }
     setAdding(false);
   }
 
   async function onRemoveLoc(locId: string) {
     const { error } = await removeLocationFromPlan(supabase, locId);
     if (error) Alert.alert('删除失败', error.message);
-    else await reload();
+    else { invalidateHubCache(); await reload(); }
   }
 
   async function onSearchPlace(rawKeyword?: string) {
@@ -262,6 +267,7 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
     });
     if (error) Alert.alert('添加失败', error.message);
     else {
+      invalidateHubCache();
       setSearchKeyword('');
       setSearchResults([]);
       await reload();
@@ -305,7 +311,7 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
   }
 
   return (
-    <View style={styles.root}>
+    <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <View style={styles.topBar}>
         <Pressable onPress={onBack} style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}>
           <Text style={styles.backText}>‹ 返回</Text>
@@ -314,13 +320,15 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
           <Text style={styles.title} numberOfLines={1}>{plan.title}</Text>
           <Text style={styles.dateText}>📅 {plan.plan_date}</Text>
         </View>
-        <Pressable
-          onPress={() => setDebugOpen(true)}
-          hitSlop={10}
-          style={({ pressed }) => [styles.debugBtn, pressed && styles.pressed]}
-        >
-          <Text style={styles.debugBtnText}>🐞</Text>
-        </Pressable>
+        {SHOW_DEBUG_UI ? (
+          <Pressable
+            onPress={() => setDebugOpen(true)}
+            hitSlop={10}
+            style={({ pressed }) => [styles.debugBtn, pressed && styles.pressed]}
+          >
+            <Text style={styles.debugBtnText}>🐞</Text>
+          </Pressable>
+        ) : null}
         <Pressable
           onPress={() => onStartTracking(plan)}
           style={({ pressed }) => [styles.startBtn, pressed && styles.pressed, plan.locations.length === 0 && styles.startBtnDisabled]}
@@ -330,7 +338,7 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
         </Pressable>
       </View>
 
-      <DebugLogModal visible={debugOpen} onClose={() => setDebugOpen(false)} />
+      {SHOW_DEBUG_UI ? <DebugLogModal visible={debugOpen} onClose={() => setDebugOpen(false)} /> : null}
 
       <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
         {/* 计划步骤 */}
@@ -500,40 +508,40 @@ export function PlanDetailScreen({ planId, userId, onBack, onStartTracking, init
           })}
         </View>
       </ScrollView>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: C.bg },
+  root: { flex: 1, backgroundColor: "transparent" },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   topBar: { flexDirection: 'row', alignItems: 'center', padding: 16, paddingTop: 12, gap: 8 },
   backBtn: { paddingRight: 8, paddingVertical: 4 },
   backText: { fontSize: 16, fontWeight: '600', color: C.primary },
-  debugBtn: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border },
+  debugBtn: { width: 36, height: 36, borderRadius: 3, alignItems: 'center', justifyContent: 'center', backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border },
   debugBtnText: { fontSize: 16 },
   title: { fontSize: 16, fontWeight: '700', color: C.text },
   dateText: { fontSize: 12, color: C.muted, marginTop: 2 },
   startBtn: { backgroundColor: C.primary, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 10 },
   startBtnText: { color: '#fff', fontSize: 13, fontWeight: '700' },
   startBtnDisabled: { opacity: 0.4 },
-  section: { margin: 16, marginTop: 0, backgroundColor: C.card, borderRadius: 16, padding: 16, borderWidth: 1, borderColor: C.border },
+  section: { margin: 16, marginTop: 0, backgroundColor: C.card, borderRadius: 3, padding: 16, borderWidth: 1, borderColor: C.border },
   sectionTitle: { fontSize: 15, fontWeight: '700', color: C.text, marginBottom: 12 },
   stepRow: { flexDirection: 'row', marginBottom: 10 },
   stepNum: { width: 22, fontSize: 13, fontWeight: '800', color: C.primary },
   stepText: { flex: 1, fontSize: 14, lineHeight: 20, color: C.text },
-  stepHighlight: { fontWeight: '800', color: C.primary, backgroundColor: '#FCE7F3' },
+  stepHighlight: { fontWeight: '800', color: C.primary, backgroundColor: C.primaryLight },
   locRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 10, gap: 10 },
-  locIndex: { width: 28, height: 28, borderRadius: 14, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' },
+  locIndex: { width: 28, height: 28, borderRadius: 3, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' },
   locIndexText: { color: '#fff', fontSize: 13, fontWeight: '700' },
   locName: { fontSize: 14, fontWeight: '600', color: C.text },
   locAddr: { fontSize: 12, color: C.muted, marginTop: 2 },
   removeBtn: { paddingHorizontal: 8, paddingVertical: 4 },
-  removeBtnText: { fontSize: 12, color: '#DC2626' },
+  removeBtnText: { fontSize: 12, color: C.danger },
   categoryScroll: { marginBottom: 12 },
   categoryContent: { gap: 8 },
-  categoryChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border, flexDirection: 'row', alignItems: 'center', gap: 4 },
-  categoryChipHit: { backgroundColor: '#FCE7F3', borderColor: C.primary, borderWidth: 1.5 },
+  categoryChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 3, backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border, flexDirection: 'row', alignItems: 'center', gap: 4 },
+  categoryChipHit: { backgroundColor: C.primaryLight, borderColor: C.primary, borderWidth: 1.5 },
   categoryChipActive: { backgroundColor: C.primary, borderColor: C.primary },
   categoryChipDisabled: { opacity: 0.5 },
   categoryChipText: { fontSize: 13, fontWeight: '600', color: C.text },
@@ -541,15 +549,15 @@ const styles = StyleSheet.create({
   categoryChipTextActive: { color: '#fff' },
   hitDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: C.primary },
   poiRow: { flexDirection: 'row', alignItems: 'center', padding: 12, backgroundColor: C.inputBg, borderRadius: 12, marginBottom: 8, borderWidth: 1, borderColor: C.border },
-  poiRowAdded: { borderColor: '#86EFAC', backgroundColor: '#F0FDF4' },
+  poiRowAdded: { borderColor: C.successBorder, backgroundColor: C.successBg },
   poiName: { fontSize: 14, fontWeight: '600', color: C.text },
   poiAddr: { fontSize: 12, color: C.muted, marginTop: 2 },
   poiRight: { alignItems: 'flex-end', paddingLeft: 8, gap: 2 },
   distText: { fontSize: 11, color: C.muted },
   addText: { fontSize: 13, color: C.primary, fontWeight: '700' },
-  addedText: { fontSize: 12, color: '#22C55E', fontWeight: '700' },
+  addedText: { fontSize: 12, color: C.success, fontWeight: '700' },
   manualInput: { borderWidth: 1, borderColor: C.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, fontSize: 14, color: C.text, backgroundColor: C.inputBg },
-  errorText: { marginTop: 10, padding: 10, borderRadius: 8, backgroundColor: '#FEE2E2', color: '#B91C1C', fontSize: 13, lineHeight: 19, borderWidth: 1, borderColor: '#FECACA' },
+  errorText: { marginTop: 10, padding: 10, borderRadius: 8, backgroundColor: C.dangerBg, color: C.dangerText, fontSize: 13, lineHeight: 19, borderWidth: 1, borderColor: C.dangerBorder },
   searchBtn: { backgroundColor: C.primary, paddingHorizontal: 16, borderRadius: 10, justifyContent: 'center', alignItems: 'center', minWidth: 60 },
   searchBtnText: { color: '#fff', fontSize: 14, fontWeight: '700' },
   muted: { fontSize: 13, color: C.muted, lineHeight: 20 },

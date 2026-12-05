@@ -2,17 +2,19 @@ import { describe, expect, it } from 'vitest';
 import { getMatchesBackScreen, getTodayRouteBackScreen } from './routeBackTargets';
 
 describe('FullscreenRoutes route helpers', () => {
-  it('returns hub when leaving full matches', () => {
-    expect(getMatchesBackScreen('full', 'hub')).toBe('hub');
+  it('returns prevScreen when leaving full matches', () => {
+    expect(getMatchesBackScreen('full', 'hub', 'hub')).toBe('hub');
+    expect(getMatchesBackScreen('full', 'hub', 'my')).toBe('my');
+    expect(getMatchesBackScreen('full', 'todayDone', 'footprints')).toBe('footprints');
   });
 
   it('returns todayRoute when leaving today match from route flow', () => {
-    expect(getMatchesBackScreen('todayMatch', 'hub')).toBe('todayRoute');
-    expect(getMatchesBackScreen('todayMatch', 'planDetail')).toBe('todayRoute');
+    expect(getMatchesBackScreen('todayMatch', 'hub', 'hub')).toBe('todayRoute');
+    expect(getMatchesBackScreen('todayMatch', 'planDetail', 'hub')).toBe('todayRoute');
   });
 
   it('returns todayDone when leaving today match from completed flow', () => {
-    expect(getMatchesBackScreen('todayMatch', 'todayDone')).toBe('todayDone');
+    expect(getMatchesBackScreen('todayMatch', 'todayDone', 'hub')).toBe('todayDone');
   });
 
   it('maps today route origins to back screens', () => {

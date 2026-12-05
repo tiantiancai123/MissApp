@@ -1,20 +1,45 @@
+# Dependencies
 node_modules/
+
+# Expo / Metro
 .expo/
 .expo-shared/
+dist/
+web-build/
+
+# Environment & secrets
 .env
 .env.*
 !.env.example
+supabase/functions/**/.env*
+
+# IDE / editor
+.idea/
 .vscode/
+*.iml
 .DS_Store
 
-# 本地构建产物
+# Logs & coverage
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+coverage/
+*.tsbuildinfo
+
+# Native build artifacts
 *.apk
 *.aab
+*.ipa
+android/app/build/
+android/.gradle/
+android/build/
+ios/build/
+ios/Pods/
 
-# Supabase CLI 本地缓存（含 access token / project ref 等敏感信息，不入库）
+# Supabase CLI local cache (tokens / project refs)
 supabase/.temp/
 supabase/.branches/
 
-# Edge Functions 本地环境变量（如果以后用 supabase functions serve 调试）
-supabase/functions/**/.env*
-
+# Nested local design tool (separate repo; do not vendor into app)
+tools/ui-cover-studio/

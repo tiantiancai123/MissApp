@@ -5,9 +5,9 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Text,
   View,
-} from 'react-native';
+} from "react-native";
+import { Text } from "../components/Paper";
 import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import { loadMyPlans, type SavedPlan } from '../lib/plansApi';
@@ -15,6 +15,7 @@ import { loadTodayCheckins, type Checkin } from '../lib/checkinApi';
 import { loadMyMatches, type Match } from '../lib/matchApi';
 import { getStaleHubCache } from '../lib/hubCache';
 import { getStaleMatchesCache } from '../lib/matchesCache';
+import { getLocalDay } from '../lib/localDay';
 import { C } from '../lib/theme';
 
 type Props = {
@@ -40,7 +41,7 @@ type Props = {
  *   - 今天因为相同足迹匹配到的人 → 点击直接进聊天
  */
 export function TodayCompletedScreen({ userId, onBack, onOpenMatchChat, onOpenPlanRoute }: Props) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalDay();
 
   /**
    * Mount 时立即尝试从 hubCache + matchesCache 拿现成数据：
@@ -199,7 +200,7 @@ export function TodayCompletedScreen({ userId, onBack, onOpenMatchChat, onOpenPl
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: C.bg },
+  root: { flex: 1, backgroundColor: "transparent" },
   center: { justifyContent: 'center', alignItems: 'center' },
   topBar: { flexDirection: 'row', alignItems: 'center', padding: 16, paddingTop: 12 },
   backText: { fontSize: 16, fontWeight: '600', color: C.primary, width: 50 },
@@ -210,7 +211,7 @@ const styles = StyleSheet.create({
   emptyHint: { fontSize: 13, color: C.muted, fontStyle: 'italic', marginBottom: 22, paddingVertical: 8 },
 
   // 打卡行
-  checkinRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.successBg, borderWidth: 1, borderColor: '#86EFAC', borderRadius: 12, padding: 12, gap: 10 },
+  checkinRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.successBg, borderWidth: 1, borderColor: C.successBorder, borderRadius: 12, padding: 12, gap: 10 },
   checkinDot: { width: 26, height: 26, borderRadius: 13, backgroundColor: C.success, alignItems: 'center', justifyContent: 'center' },
   checkinDotText: { color: '#fff', fontSize: 12, fontWeight: '700' },
   checkinName: { fontSize: 14, fontWeight: '600', color: C.text },

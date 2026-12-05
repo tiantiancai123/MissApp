@@ -1,5 +1,6 @@
 import React, { Component, type ReactNode } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from "react-native";
+import { Text } from "../components/Paper";
 import { C } from '../lib/theme';
 import { captureException } from '../lib/monitoring';
 
@@ -35,7 +36,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     padding: 32,
-    backgroundColor: C.bg,
+    backgroundColor: "transparent",
   },
   title: { fontSize: 18, fontWeight: '700', marginBottom: 12, color: C.danger },
   body: { fontSize: 14, color: '#444', textAlign: 'center' },

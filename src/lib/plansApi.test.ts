@@ -47,7 +47,7 @@ function buildPlansSupabaseMock(opts: {
     error: null,
   })));
 
-  const orderPlans = vi.fn(opts.plansOrder ?? (() => Promise.resolve({ data: [planRow], error: null })));
+  const orderPlans = vi.fn(opts.plansOrder ?? (() => Promise.resolve({ data: [{...planRow,locations:[locationRow]}], error: null })));
   const orderLocs = vi.fn(opts.locsOrder ?? (() => Promise.resolve({ data: [locationRow], error: null })));
 
   const from = vi.fn((table: string) => {
@@ -162,7 +162,7 @@ describe('savePlan', () => {
 });
 
 describe('loadMyPlans', () => {
-  it('merges locations by plan id', async () => {
+  it('loads plans and their locations in one request', async () => {
     const m = buildPlansSupabaseMock({});
     const supabase = m as unknown as SupabaseClient;
 
@@ -173,7 +173,7 @@ describe('loadMyPlans', () => {
     expect(plans[0].locations).toHaveLength(1);
     expect(plans[0].locations[0].name).toBe('N');
     expect(m.orderPlans).toHaveBeenCalled();
-    expect(m.orderLocs).toHaveBeenCalled();
+    expect(m.orderLocs).not.toHaveBeenCalled();
   });
 
   it('returns empty list when no plans', async () => {

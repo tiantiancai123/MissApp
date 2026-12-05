@@ -1,0 +1,63 @@
+// 使用本机 PGlite 验证 PostgreSQL 事务和 RLS，不连接线上库。
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const { PGlite } = await import(process.env.MISS_PGLITE_MODULE || '@electric-sql/pglite');
+const db = new PGlite();
+await db.exec(`
+create role authenticated; create role anon; create schema auth; create schema storage;
+create table auth.users(id uuid primary key);
+create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid$$;
+grant usage on schema public,auth,storage to authenticated,anon; grant execute on function auth.uid() to authenticated,anon;
+create table public.saved_plans(id uuid primary key default gen_random_uuid(),user_id uuid references auth.users(id),title text,plan_date date,steps jsonb);
+create table public.plan_locations(id uuid primary key default gen_random_uuid(),plan_id uuid references public.saved_plans(id),name text,address text,lat double precision,lng double precision,sort_order integer,amap_poi_id text);
+create table public.user_blocks(blocker uuid,blocked uuid);
+alter table public.saved_plans enable row level security;
+create policy plan_owner on public.saved_plans for all to authenticated using(user_id=auth.uid()) with check(user_id=auth.uid());
+alter table public.plan_locations enable row level security;
+create policy locations_owner on public.plan_locations for all to authenticated using(exists(select 1 from saved_plans p where p.id=plan_id and p.user_id=auth.uid())) with check(exists(select 1 from saved_plans p where p.id=plan_id and p.user_id=auth.uid()));
+create table public.posts(id uuid primary key,author_id uuid,visibility text);
+create table public.post_images(post_id uuid,storage_path text,sort_order integer);
+alter table public.post_images enable row level security;
+create policy broad_images on public.post_images for all to authenticated using(true) with check(true);
+create table storage.buckets(id text primary key,public boolean);
+insert into storage.buckets values('post-images',true),('avatars',true);
+create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text);
+alter table storage.objects enable row level security;
+create policy old_broad_storage on storage.objects for select to public using(true);
+`);
+await db.exec(fs.readFileSync('supabase/migrations/20261020160000_weekend_flow.sql','utf8'));
+await db.exec(fs.readFileSync('supabase/migrations/20261023160000_solo_trip_and_private_images.sql','utf8'));
+await db.exec('grant select,insert,update,delete on all tables in schema public to authenticated; grant select on storage.objects to authenticated,anon;');
+const a='00000000-0000-4000-8000-000000000001',b='00000000-0000-4000-8000-000000000002';
+const privatePost='00000000-0000-4000-8000-000000000011',publicPost='00000000-0000-4000-8000-000000000012';
+await db.query('insert into auth.users values($1),($2)',[a,b]);
+await db.query("insert into posts values($1,$2,'private'),($3,$2,'public')",[privatePost,a,publicPost]);
+for(const id of [privatePost,publicPost]) {
+ const path=`${a}/${id}/0__full.jpg`;
+ await db.query('insert into post_images values($1,$2,0)',[id,path]);
+ await db.query("insert into storage.objects(bucket_id,name) values('post-images',$1),('post-images',$2)",[path,path.replace('__full','__thumb')]);
+}
+async function as(id,role='authenticated') { await db.exec('reset role'); await db.query("select set_config('request.jwt.claim.sub',$1,false)",[id]); await db.exec(`set role ${role}`); }
+await as(a);
+assert.equal((await db.query('select public.solo_storage_ready() ready')).rows[0].ready,true);
+assert.equal((await db.query("select * from storage.objects where bucket_id='post-images'")).rows.length,4);
+await as(b);
+assert.equal((await db.query("select * from storage.objects where bucket_id='post-images'")).rows.length,2,'private full and thumbnail hidden');
+await assert.rejects(()=>db.query('insert into post_images values($1,$2,0)',[publicPost,`${b}/${publicPost}/forged.jpg`]),'cannot insert a forged association');
+await as('', 'anon');
+assert.equal((await db.query("select * from storage.objects where bucket_id='post-images'")).rows.length,0,'anonymous denied despite legacy permissive policy');
+await as(a); await db.query('insert into user_blocks values($1,$2)',[a,b]);
+await as(b); assert.equal((await db.query("select * from storage.objects where bucket_id='post-images'")).rows.length,0,'blocked user cannot read public images');
+await as(a);
+const one={id:'p1',name:'原地点',address:'公共地址',lat:39.9,lng:116.4};
+const two={...one,id:'p2',name:'新地点',lat:39.901};
+const pid=(await db.query("select create_weekend_plan('随性周末','2026-10-24',$1::jsonb) id",[JSON.stringify({places:[one]})])).rows[0].id;
+const before=(await db.query('select id from plan_locations where plan_id=$1',[pid])).rows[0].id;
+await db.query('update saved_plans set weekend=$1 where id=$2',[JSON.stringify({places:[one,two]}),pid]);
+const locations=(await db.query('select * from plan_locations where plan_id=$1 order by sort_order',[pid])).rows;
+assert.equal(locations.length,2);assert.equal(locations[0].id,before,'existing location IDs retained');assert.equal(locations[1].amap_poi_id,'p2');
+await assert.rejects(()=>db.query('update saved_plans set weekend=$1 where id=$2',[JSON.stringify({places:[one,{...two,lat:999}]}),pid]));
+assert.equal((await db.query('select count(*)::int n from plan_locations where plan_id=$1',[pid])).rows[0].n,2,'failed route update rolls back');
+await as(b); assert.equal((await db.query('select * from saved_plans where id=$1',[pid])).rows.length,0);
+console.log(JSON.stringify({passed:true,checks:['private bucket','owner full+thumbnail','public image visibility','anonymous denied','legacy permissive policy restricted','forged reference denied','mutual block','atomic locations sync','stable location IDs','transaction rollback','plan isolation']}));
+await db.close();

@@ -28,6 +28,8 @@ const CACHE_TTL_MS = 30 * 1000;
 let cache: MatchesCacheData | null = null;
 let cacheUserId: string | null = null;
 let inflight: Promise<MatchesCacheData | null> | null = null;
+let inflightUserId: string | null = null;
+let generation = 0;
 
 /** 拿"足够新鲜"的缓存（< 30s），过期返回 null。 */
 export function getMatchesCache(userId: string): MatchesCacheData | null {
@@ -49,31 +51,38 @@ export function getStaleMatchesCache(userId: string): MatchesCacheData | null {
 /**
  * 主动预热 / 刷新匹配列表缓存。
  *   - 同一时刻多次调用合并为同一个请求（inflight 去重）
- *   - { force: true } 忽略 inflight，强刷
+ *   - { force: true } 忽略新鲜度，但仍复用正在进行的请求
  */
 export async function prewarmMatches(
   userId: string,
   opts?: { force?: boolean },
 ): Promise<MatchesCacheData | null> {
-  if (!opts?.force && inflight && cacheUserId === userId) return inflight;
+  if (!opts?.force) {
+    const fresh = getMatchesCache(userId);
+    if (fresh) return fresh;
+  }
+  if (inflight && inflightUserId === userId) return inflight;
+  const startedGeneration = generation;
 
   const promise = (async () => {
     try {
-      const { matches } = await loadMyMatches(supabase, userId);
+      const { matches, error } = await loadMyMatches(supabase, userId);
+      if (generation !== startedGeneration) return null;
+      if (error) return getStaleMatchesCache(userId);
       const fresh: MatchesCacheData = { matches, loadedAt: Date.now() };
       cache = fresh;
       cacheUserId = userId;
-      // 拿到匹配列表后立刻在后台预取 Top5 聊天记录（fire-and-forget）：
-      // 这样用户从登录 → Hub → 我的伯乐整个路径里，消息缓存早已填好，
-      // 点进任意聊天都能 0ms 出消息列表，体感和微信一致。
-      prewarmChatMessages(matches).catch(() => {});
       return fresh;
     } catch {
       return null;
     }
   })();
 
-  inflight = promise.finally(() => { inflight = null; });
+  const tracked = promise.finally(() => {
+    if (inflight === tracked) { inflight = null; inflightUserId = null; }
+  });
+  inflight = tracked;
+  inflightUserId = userId;
   return promise;
 }
 
@@ -91,7 +100,7 @@ export async function prewarmMatches(
  */
 export async function prewarmChatMessages(
   matches: Match[],
-  limit = 5,
+  limit = 2,
 ): Promise<void> {
   const sorted = [...matches]
     .filter((m) => m.friend_status !== 'pending') // 待审好友请求进不去聊天
@@ -115,6 +124,8 @@ export async function prewarmChatMessages(
 
 /** 退登 / 切账号时清掉。 */
 export function clearMatchesCache() {
+  generation += 1;
+  inflightUserId = null;
   cache = null;
   cacheUserId = null;
   inflight = null;

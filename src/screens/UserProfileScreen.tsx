@@ -1,9 +1,12 @@
-import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, InteractionManager, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { PhotoGallery } from "../components/PhotoGallery";
+import React, { useEffect, useState, useRef } from 'react';
+import { ActivityIndicator, InteractionManager, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Text } from "../components/Paper";
 import { Image } from '../components/CachedImage';
 import { supabase } from '../lib/supabase';
 import { loadProfile, profileFromHeroPrefetch, type Profile, type ProfileHeroPrefetch } from '../lib/profileApi';
-import { loadEnrichedPosts, type EnrichedPost } from '../lib/footprintsApi';
+import { loadEnrichedPosts, FEED_PAGE_SIZE, type EnrichedPost } from '../lib/footprintsApi';
+import { loadRecentPlacesForUser, type RecentPlace } from '../lib/checkinApi';
 import { ModerationActionsModal } from '../components/ModerationActionsModal';
 import { isUserBlocked, loadBlockersOfMe } from '../lib/moderationApi';
 import { C } from '../lib/theme';
@@ -19,12 +22,15 @@ type Props = {
   initialHero?: ProfileHeroPrefetch | null;
 };
 
-type RecentPlace = { place_name: string; checked_at: string };
-
 export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile, onPublishFootprint, onSendMessage, initialHero }: Props) {
   const [profile, setProfile] = useState<Profile | null>(() => profileFromHeroPrefetch(userId, initialHero));
   const [places, setPlaces] = useState<RecentPlace[]>([]);
   const [posts, setPosts] = useState<EnrichedPost[]>([]);
+  const [hasMorePosts, setHasMorePosts] = useState(false);
+  const [moreLoading, setMoreLoading] = useState(false);
+  const [postError, setPostError] = useState("");
+  const moreLock = useRef(false);
+  const profileId = useRef(userId); profileId.current = userId;
   const [extrasLoading, setExtrasLoading] = useState(true);
 
   const [tab, setTab] = useState<'places' | 'posts'>('places');
@@ -60,26 +66,17 @@ export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile
           } else {
             setBlockedByRelation(false);
           }
-          const sevenDaysAgo = new Date();
-          sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-
-          const [{ profile: p }, chkRes, { posts: userPosts }] = await Promise.all([
+          // 近 7 天足迹走 SECURITY DEFINER RPC：服务端做隐身/屏蔽过滤，只回地点名不回坐标
+          const [{ profile: p }, { places: recent }, { posts: userPosts }] = await Promise.all([
             loadProfile(supabase, userId),
-            supabase
-              .from('checkins')
-              .select('place_name, checked_at')
-              .eq('user_id', userId)
-              .not('plan_location_id', 'is', null)
-              .gte('checked_at', sevenDaysAgo.toISOString())
-              .order('checked_at', { ascending: false })
-              .limit(20),
+            loadRecentPlacesForUser(supabase, userId, { days: 7, limit: 20 }),
             loadEnrichedPosts(supabase, viewerId, 'user', userId),
           ]);
           if (!alive) return;
 
           setProfile(p);
-          setPlaces((chkRes.data || []) as RecentPlace[]);
-          setPosts(userPosts);
+          setPlaces(recent);
+          setPosts(userPosts); setHasMorePosts(userPosts.length === FEED_PAGE_SIZE);
         } finally {
           if (alive) setExtrasLoading(false);
         }
@@ -88,6 +85,18 @@ export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile
     return () => { alive = false; task.cancel(); };
   }, [userId, currentUserId]);
 
+  async function loadMorePosts() {
+    if (moreLock.current || !hasMorePosts || !posts.length) return;
+    moreLock.current = true; setMoreLoading(true); setPostError("");
+    try {
+      const result = await loadEnrichedPosts(supabase,currentUserId || userId,'user',userId,posts[posts.length-1]);
+      if (profileId.current !== userId) return;
+      if (result.error) throw result.error;
+      setPosts(previous => [...previous,...result.posts.filter(p => !previous.some(old => old.id === p.id))]);
+      setHasMorePosts(result.posts.length === FEED_PAGE_SIZE);
+    } catch { if (profileId.current === userId) setPostError("加载失败，请重试。"); }
+    finally { moreLock.current = false; if (profileId.current === userId) setMoreLoading(false); }
+  }
   const hidden = profile?.visibility === 'hidden';
   const contentHidden = hidden || blockedByRelation;
 
@@ -129,7 +138,7 @@ export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile
 
         <View style={styles.hero}>
           {profile?.avatar_url ? (
-            <Image source={{ uri: profile.avatar_url }} style={styles.avatarImg} />
+            <Image fullSize source={{ uri: profile.avatar_url }} style={styles.avatarImg} />
           ) : (
             <View style={styles.avatarPlaceholder}>
               <Text style={styles.avatarPlaceholderText}>
@@ -167,7 +176,7 @@ export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile
           <>
             <View style={styles.tabBar}>
               <Pressable onPress={() => setTab('posts')} style={[styles.tab, tab === 'posts' && styles.tabActive]}>
-                <Text style={[styles.tabText, tab === 'posts' && styles.tabTextActive]}>瞬间 {posts.length}</Text>
+                <Text style={[styles.tabText, tab === 'posts' && styles.tabTextActive]}>瞬间 {posts.length}{hasMorePosts ? "+" : ""}</Text>
               </Pressable>
               <Pressable onPress={() => setTab('places')} style={[styles.tab, tab === 'places' && styles.tabActive]}>
                 <Text style={[styles.tabText, tab === 'places' && styles.tabTextActive]}>共同足迹 {places.length}</Text>
@@ -209,13 +218,7 @@ export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile
                       {new Date(p.created_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
                     </Text>
                     {p.body ? <Text style={styles.postBody}>{p.body}</Text> : null}
-                    {p.imageUrls.length > 0 && (
-                      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 8 }}>
-                        {p.imageUrls.map((url) => (
-                          <Image key={url} source={{ uri: url }} style={styles.postImg} />
-                        ))}
-                      </ScrollView>
-                    )}
+                    {p.imageUrls.length > 0 && <PhotoGallery urls={p.imageUrls}/>}
                     <View style={styles.postFooter}>
                       <Text style={styles.postFooterText}>❤️ {p.likeCount}</Text>
                       <Text style={styles.postFooterText}>💬 {p.comments.length}</Text>
@@ -224,6 +227,7 @@ export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile
                 ))
               )
             )}
+            {tab === "posts" && hasMorePosts && <Pressable disabled={moreLoading} onPress={() => { void loadMorePosts(); }} style={{padding:20,alignItems:"center"}}><Text>{postError || (moreLoading ? "正在加载…" : "查看更多足迹")}</Text></Pressable>}
           </>
         )}
       </ScrollView>
@@ -232,30 +236,30 @@ export function UserProfileScreen({ userId, currentUserId, onBack, onEditProfile
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: '#F3F4F6' },
+  root: { flex: 1, backgroundColor: "transparent" },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
-  cover: { height: 132, backgroundColor: '#42C7D2', borderBottomLeftRadius: 22, borderBottomRightRadius: 22, marginBottom: 14 },
+  cover: { height: 132, backgroundColor: C.primaryLight, borderBottomWidth: 1, borderColor: C.border, marginBottom: 14 },
   topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingTop: 18 },
   navBtn: { width: 50, height: 44, justifyContent: 'center' },
   navBtnRight: { alignItems: 'flex-end' },
   backText: { fontSize: 24, fontWeight: '900', color: C.primary },
   title: { fontSize: 18, fontWeight: '900', color: C.text },
   scrollContent: { paddingHorizontal: 18, paddingBottom: 40, paddingTop: 0 },
-  hero: { alignItems: 'center', marginBottom: 20, backgroundColor: 'rgba(255,255,255,0.94)', borderRadius: 24, borderWidth: 1, borderColor: C.border, padding: 22 },
-  avatarImg: { width: 104, height: 104, borderRadius: 52, backgroundColor: '#F3E8FF', marginBottom: 12, borderWidth: 4, borderColor: '#fff' },
-  avatarPlaceholder: { width: 104, height: 104, borderRadius: 52, backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center', marginBottom: 12, borderWidth: 4, borderColor: '#fff' },
+  hero: { alignItems: 'center', marginBottom: 20, backgroundColor: C.card, borderRadius: 3, borderWidth: 1, borderColor: C.border, padding: 22 },
+  avatarImg: { width: 104, height: 104, borderRadius: 52, backgroundColor: C.avatarBg, marginBottom: 12, borderWidth: 4, borderColor: '#fff' },
+  avatarPlaceholder: { width: 104, height: 104, borderRadius: 52, backgroundColor: C.primaryLight, alignItems: 'center', justifyContent: 'center', marginBottom: 12, borderWidth: 4, borderColor: '#fff' },
   avatarPlaceholderText: { fontSize: 36, color: C.primary, fontWeight: '700' },
   name: { fontSize: 28, fontWeight: '900', color: C.text },
   bio: { marginTop: 8, fontSize: 14, color: C.text, textAlign: 'center', lineHeight: 20, paddingHorizontal: 20 },
   bioMuted: { marginTop: 8, fontSize: 13, color: C.muted, fontStyle: 'italic' },
   profileMetaRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 12 },
-  profileMetaChip: { overflow: 'hidden', borderRadius: 12, backgroundColor: '#FFF0F6', paddingHorizontal: 10, paddingVertical: 5, color: C.primary, fontSize: 12, fontWeight: '700' },
+  profileMetaChip: { overflow: 'hidden', borderRadius: 12, backgroundColor: C.primaryBg, paddingHorizontal: 10, paddingVertical: 5, color: C.primary, fontSize: 12, fontWeight: '700' },
   heroActionRow: { flexDirection: 'row', gap: 10, marginTop: 16 },
-  heroActionBtn: { borderRadius: 14, borderWidth: 1, borderColor: C.border, backgroundColor: C.card, paddingHorizontal: 18, paddingVertical: 10 },
+  heroActionBtn: { borderRadius: 3, borderWidth: 1, borderColor: C.border, backgroundColor: C.card, paddingHorizontal: 18, paddingVertical: 10 },
   heroActionText: { color: C.text, fontSize: 13, fontWeight: '800' },
-  heroActionBtnPrimary: { borderRadius: 14, backgroundColor: C.primary, paddingHorizontal: 18, paddingVertical: 10 },
+  heroActionBtnPrimary: { borderRadius: 3, backgroundColor: C.primary, paddingHorizontal: 18, paddingVertical: 10 },
   heroActionTextPrimary: { color: '#fff', fontSize: 13, fontWeight: '800' },
-  messageBtn: { marginTop: 16, borderRadius: 14, backgroundColor: C.primary, paddingHorizontal: 28, paddingVertical: 10 },
+  messageBtn: { marginTop: 16, borderRadius: 3, backgroundColor: C.primary, paddingHorizontal: 28, paddingVertical: 10 },
   messageBtnText: { color: '#fff', fontSize: 14, fontWeight: '800' },
 
   tabBar: { flexDirection: 'row', marginBottom: 12, backgroundColor: C.inputBg, borderRadius: 12, padding: 4 },
@@ -272,10 +276,10 @@ const styles = StyleSheet.create({
   placeName: { fontSize: 14, fontWeight: '600', color: C.text },
   placeTime: { fontSize: 11, color: C.muted, marginTop: 2 },
 
-  postCard: { backgroundColor: C.card, borderRadius: 14, padding: 14, marginBottom: 10, borderWidth: 1, borderColor: C.border },
+  postCard: { backgroundColor: C.card, borderRadius: 3, padding: 14, marginBottom: 10, borderWidth: 1, borderColor: C.border },
   postTime: { fontSize: 11, color: C.muted },
   postBody: { fontSize: 14, color: C.text, lineHeight: 21, marginTop: 6 },
-  postImg: { width: 120, height: 120, borderRadius: 10, marginRight: 8, backgroundColor: '#F3E8FF' },
+  postImg: { width: 120, height: 120, borderRadius: 10, marginRight: 8, backgroundColor: C.avatarBg },
   postFooter: { flexDirection: 'row', gap: 16, marginTop: 10 },
   postFooterText: { fontSize: 12, color: C.muted, fontWeight: '600' },
 

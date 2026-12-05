@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import {
-  ActivityIndicator, Alert, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View,
-} from 'react-native';
+  ActivityIndicator, Alert, Modal, Platform, Pressable, StyleSheet, TextInput, View,
+} from "react-native";
+import { Text } from "./Paper";
 import { supabase } from '../lib/supabase';
 import { blockUser, submitReport, type ReportTargetType } from '../lib/moderationApi';
 import { C } from '../lib/theme';
@@ -156,9 +157,9 @@ const styles = StyleSheet.create({
   backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(15, 23, 42, 0.32)' },
   cardOuter: { width: '100%', maxWidth: 320, paddingHorizontal: 24, zIndex: 1 },
   card: {
-    backgroundColor: C.card, borderRadius: 18, padding: 20, borderWidth: 1, borderColor: '#F9A8D4',
+    backgroundColor: C.modal, borderRadius: 3, padding: 20, borderWidth: 1, borderColor: C.primaryLight,
     ...Platform.select({
-      ios: { shadowColor: '#BE185D', shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.12, shadowRadius: 18 },
+      ios: { shadowColor: C.primary, shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.12, shadowRadius: 18 },
       android: { elevation: 8 },
       default: {},
     }),

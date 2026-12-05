@@ -3,9 +3,10 @@ import { Alert } from 'react-native';
 import { supabase } from '../../lib/supabase';
 import { mapLoginError, mapRegisterError, ensureProfile } from '../../lib/authErrors';
 import { clearHubCache } from '../../lib/hubCache';
+import { clearPrivateCache } from '../../privacy/clearPrivateCache';
 import { clearMatchesCache } from '../../lib/matchesCache';
 import { clearMessagesCache } from '../../lib/messagesCache';
-import { prewarmSavedPlans, getStaleSavedPlans, clearSavedPlansCache } from '../../lib/savedPlansCache';
+import { clearSavedPlansCache } from '../../lib/savedPlansCache';
 import type { NavigationAction } from '../../navigation/navigationReducer';
 import type { AuthedScreen } from '../../navigation/types';
 import type { AuthFormMode } from './useAuthForm';
@@ -124,21 +125,10 @@ export function useAuthActions(input: {
     }
   }, [email, password, setFormError, setLoading, setPassword, navigateTo]);
 
-  const openSavedPlans = useCallback(async () => {
+  const openSavedPlans = useCallback(() => {
     if (!authUserId) return;
-    const cached = getStaleSavedPlans(authUserId);
-    if (cached) {
-      dispatch({ type: 'setSavedPlans', plans: cached });
-      navigateTo('savedPlans');
-      prewarmSavedPlans(authUserId, { force: true })
-        .then((plans) => dispatch({ type: 'setSavedPlans', plans }))
-        .catch(() => {});
-      return;
-    }
-    const plans = await prewarmSavedPlans(authUserId);
-    dispatch({ type: 'setSavedPlans', plans });
     navigateTo('savedPlans');
-  }, [authUserId, dispatch, navigateTo]);
+  }, [authUserId, navigateTo]);
 
   const handleLogout = useCallback(async () => {
     setLoading(true);
@@ -154,6 +144,7 @@ export function useAuthActions(input: {
         clearMatchesCache();
         clearMessagesCache();
         clearSavedPlansCache();
+        await clearPrivateCache();
       }
     } finally {
       setLoading(false);
@@ -192,6 +183,7 @@ export function useAuthActions(input: {
                 clearMatchesCache();
                 clearMessagesCache();
                 clearSavedPlansCache();
+                await clearPrivateCache();
                 Alert.alert('账号已注销', '你的所有数据已删除，感谢一路相伴。');
               } finally {
                 setLoading(false);

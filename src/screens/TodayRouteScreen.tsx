@@ -1,17 +1,21 @@
+import { protectedImageUri } from '../lib/protectedImages';
+import { requestPhotoPermission } from '../privacy/permissions';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   InteractionManager,
+  KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
-  Text,
   TextInput,
   View,
-} from 'react-native';
+} from "react-native";
+import { Text } from "../components/Paper";
 import { Image } from '../components/CachedImage';
 import WebView from 'react-native-webview';
 import * as ImagePicker from 'expo-image-picker';
@@ -19,12 +23,17 @@ import { supabase } from '../lib/supabase';
 import { type SavedPlan } from '../lib/plansApi';
 import { loadTodayCheckins, createCheckin, deleteCheckin, alreadyCheckedIn, distanceMeters, type Checkin } from '../lib/checkinApi';
 import { reverseGeocode, buildMapHtml } from '../lib/amapApi';
-import { saveTodayPlanLocations, startBackgroundLocation, stopBackgroundLocation, consumePendingCheckins, getCurrentPosition } from '../lib/locationTask';
+import {
+  saveTodayPlanLocations, startBackgroundLocation, stopBackgroundLocation,
+  readPendingCheckins, removePendingCheckin, getCurrentPosition,
+} from '../lib/locationTask';
 import { triggerMatching } from '../lib/matchApi';
 import { loadProfile, type Profile } from '../lib/profileApi';
 import { createPostWithImages, POST_IMAGES_BUCKET, type PostVisibility } from '../lib/footprintsApi';
 import { logDebug } from '../lib/debugLog';
 import { getStaleTodayCheckinsForCalendarDay, upsertStaleHubTodayCheckins } from '../lib/hubCache';
+import { getLocalDay, getLocalDayRange } from '../lib/localDay';
+import { captureException } from '../lib/monitoring';
 import { DayShareCardModal } from '../components/DayShareCardModal';
 import { C } from '../lib/theme';
 
@@ -64,15 +73,21 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
    *   - 无缓存 → 用「计划地点 + 空打卡」立刻拼一版地图 HTML，WebView 当场开画，
    *     等 reload() 静默回来再换成带打卡点的图（与微信先进壳子再填数据一致）。
    */
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalDay();
   const [checkins, setCheckins] = useState<Checkin[]>(() =>
-    getStaleTodayCheckinsForCalendarDay(userId, new Date().toISOString().slice(0, 10)) ?? [],
+    getStaleTodayCheckinsForCalendarDay(userId, getLocalDay()) ?? [],
   );
   const [tracking, setTracking] = useState(false);
+  /** 「开始自动追踪」进行中：防止连点两次把 pollRef 覆盖造成双倍轮询 */
+  const [startingTracking, setStartingTracking] = useState(false);
+  const startingRef = useRef(false);
+  /** 待同步队列里有同步失败的项：显示一条温和提示，并限频 Alert */
+  const [pendingSyncFailed, setPendingSyncFailed] = useState(0);
+  const lastSyncAlertAtRef = useRef(0);
   const [mapHtml, setMapHtml] = useState(() =>
     buildRouteMapHtml(
       plan,
-      getStaleTodayCheckinsForCalendarDay(userId, new Date().toISOString().slice(0, 10)) ?? [],
+      getStaleTodayCheckinsForCalendarDay(userId, getLocalDay()) ?? [],
     ),
   );
   const [mapMounted, setMapMounted] = useState(false);
@@ -90,7 +105,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
   }
 
   const reload = useCallback(async () => {
-    const d = new Date().toISOString().slice(0, 10);
+    const d = getLocalDay();
     const { checkins: list } = await loadTodayCheckins(supabase, userId);
     setCheckins(list);
     const sig = checkinsSig(list);
@@ -121,53 +136,138 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
     return () => task.cancel();
   }, [reload, userId]);
 
+  const syncingRef = useRef(false);
+
+  /**
+   * 把后台任务攒下的待处理打卡同步到服务端。
+   *
+   * 策略：读队列 → 逐条 insert → **成功后才从队列删除**；失败的留在队列等下次轮询重试。
+   * 旧实现先清空队列再逐条写，离线 / RLS 报错时打卡会直接丢。
+   */
   async function consumeAndSync() {
-    const pending = await consumePendingCheckins();
-    for (const p of pending) {
-      const { checkins: cur } = await loadTodayCheckins(supabase, userId);
-      if (alreadyCheckedIn(cur, p.lat, p.lng)) continue;
-      let name = p.place_name;
-      let address = p.address;
-      if (!address) {
-        const geo = await reverseGeocode(p.lat, p.lng);
-        name = p.checkin_type === 'auto' ? geo.name : name;
-        address = geo.address;
+    if (syncingRef.current) return; // 15s 轮询与手动触发重叠时不要并发跑两份
+    syncingRef.current = true;
+    try {
+      const pending = await readPendingCheckins();
+      if (pending.length === 0) {
+        setPendingSyncFailed(0);
+        return;
       }
-      await createCheckin(supabase, {
-        user_id: userId,
-        plan_id: plan.id,
-        plan_location_id: p.plan_location_id ?? null,
-        place_name: name,
-        address,
-        lat: p.lat,
-        lng: p.lng,
-        checkin_type: p.checkin_type,
-      });
-      setLastAutoName(name);
-      setTimeout(() => setLastAutoName(null), 4000);
+      let failed = 0;
+      let lastError: Error | null = null;
+      let anySynced = false;
+      let { checkins: cur } = await loadTodayCheckins(supabase, userId);
+      for (const p of pending) {
+        if (alreadyCheckedIn(cur, p.lat, p.lng)) {
+          // 服务端已有同位置打卡（比如用户手动打过了）→ 当作已完成，直接出队
+          await removePendingCheckin(p);
+          continue;
+        }
+        let name = p.place_name;
+        let address = p.address;
+        if (!address) {
+          try {
+            const geo = await reverseGeocode(p.lat, p.lng);
+            name = p.checkin_type === 'auto' ? geo.name || name : name;
+            address = geo.address;
+          } catch {
+            // 逆地理失败不阻塞打卡，用原始名字
+          }
+        }
+        const { checkin, error } = await createCheckin(supabase, {
+          user_id: userId,
+          plan_id: plan.id,
+          plan_location_id: p.plan_location_id ?? null,
+          place_name: name,
+          address,
+          lat: p.lat,
+          lng: p.lng,
+          checkin_type: p.checkin_type,
+        });
+        if (error || !checkin) {
+          failed += 1;
+          lastError = error;
+          continue; // 留在队列里，下次轮询重试
+        }
+        await removePendingCheckin(p);
+        cur = [...cur, checkin];
+        anySynced = true;
+        setLastAutoName(name);
+        setTimeout(() => setLastAutoName(null), 4000);
+      }
+      setPendingSyncFailed(failed);
+      if (failed > 0) {
+        logDebug('checkin:pending-sync-failed', { failed, msg: lastError?.message });
+        // 最多 5 分钟弹一次，避免每 15 秒轮询都打断用户
+        const now = Date.now();
+        if (now - lastSyncAlertAtRef.current > 5 * 60 * 1000) {
+          lastSyncAlertAtRef.current = now;
+          Alert.alert(
+            '有打卡尚未同步',
+            `${failed} 条自动打卡暂时没能保存到服务器（${lastError?.message || '网络不可用'}）。已保留在本地，联网后会自动重试。`,
+          );
+        }
+      }
+      if (anySynced || failed === 0) await reload();
+    } finally {
+      syncingRef.current = false;
     }
-    await reload();
   }
 
   async function startTracking() {
-    await saveTodayPlanLocations(
-      plan.locations.map((l) => ({ lat: l.lat, lng: l.lng, name: l.name, address: l.address || '', id: l.id })),
-    );
-    const ok = await startBackgroundLocation();
-    if (!ok) {
-      Alert.alert('需要定位权限', '请在系统设置中允许「一个人的周末」在后台使用定位。');
-      return;
+    if (startingRef.current || tracking) return;
+    startingRef.current = true;
+    setStartingTracking(true);
+    try {
+      await saveTodayPlanLocations(
+        plan.locations.map((l) => ({ lat: l.lat, lng: l.lng, name: l.name, address: l.address || '', id: l.id })),
+      );
+      const ok = await startBackgroundLocation();
+      if (!ok) {
+        Alert.alert(
+          '需要「始终允许」定位权限',
+          '自动追踪需要后台定位。请在系统设置中把「一个人的周末」的位置权限改为「始终允许」。',
+          [
+            { text: '稍后', style: 'cancel' },
+            { text: '去设置', onPress: () => { Linking.openSettings().catch(() => {}); } },
+          ],
+        );
+        return;
+      }
+      setTracking(true);
+      // 先清掉可能残留的旧定时器，再建新的，避免叠加
+      if (pollRef.current) clearInterval(pollRef.current);
+      pollRef.current = setInterval(() => { consumeAndSync().catch(() => {}); }, 15_000);
+      await consumeAndSync();
+    } catch (e) {
+      // Android 10+ / iOS 未配置 Always 权限、或系统定位服务关闭时 startLocationUpdatesAsync 会 throw
+      const err = e instanceof Error ? e : new Error(String(e));
+      captureException(err, { tags: { source: 'startTracking' } });
+      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+      setTracking(false);
+      Alert.alert(
+        '无法开启自动追踪',
+        `${err.message || '系统拒绝了后台定位'}\n\n请确认已开启定位服务，并在系统设置中允许本应用「始终」使用位置。`,
+        [
+          { text: '知道了', style: 'cancel' },
+          { text: '去设置', onPress: () => { Linking.openSettings().catch(() => {}); } },
+        ],
+      );
+    } finally {
+      startingRef.current = false;
+      setStartingTracking(false);
     }
-    setTracking(true);
-    const prevCount = checkins.length;
-    await consumeAndSync();
-    pollRef.current = setInterval(consumeAndSync, 15_000);
   }
 
   async function stopTracking() {
     if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-    await stopBackgroundLocation();
-    setTracking(false);
+    try {
+      await stopBackgroundLocation();
+    } catch (e) {
+      captureException(e, { tags: { source: 'stopTracking' } });
+    } finally {
+      setTracking(false);
+    }
   }
 
   const [manualCheckinLoading, setManualCheckinLoading] = useState(false);
@@ -194,14 +294,13 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
 
   /** 加载今日 posts 的图片 url（用于在分享卡里展示拍的照片） */
   const loadTodayPhotoUrls = useCallback(async (): Promise<string[]> => {
-    const start = `${today}T00:00:00`;
-    const end = `${today}T23:59:59`;
+    const { start, end } = getLocalDayRange(today);
     const { data: posts } = await supabase
       .from('posts')
       .select('id')
       .eq('author_id', userId)
       .gte('created_at', start)
-      .lte('created_at', end);
+      .lt('created_at', end);
     if (!posts?.length) return [];
     const { data: imgs } = await supabase
       .from('post_images')
@@ -209,7 +308,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
       .in('post_id', posts.map((p) => p.id))
       .order('sort_order', { ascending: true });
     if (!imgs?.length) return [];
-    return imgs.map((i) => supabase.storage.from(POST_IMAGES_BUCKET).getPublicUrl(i.storage_path).data.publicUrl);
+    return imgs.map((i) => protectedImageUri(i.storage_path));
   }, [userId, today]);
 
   async function openShareCard() {
@@ -290,7 +389,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
       }
 
       // 申请相册权限并选图
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      const perm = await requestPhotoPermission();
       if (perm.status !== 'granted') {
         Alert.alert('需要相册权限', '请在系统设置里允许访问相册，再来选图打卡。');
         return;
@@ -366,7 +465,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
 
       // 情况 A：当前 200m 内有一个还没打卡的计划地点 → 按 plan.locations 顺序优先打它
       if (target.kind === 'plan') {
-        await createCheckin(supabase, {
+        const { error } = await createCheckin(supabase, {
           user_id: userId,
           plan_id: plan.id,
           plan_location_id: target.location.id,
@@ -376,6 +475,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
           lng: pos.lng,
           checkin_type: 'manual',
         });
+        if (error) { Alert.alert('打卡失败', error.message || '请稍后重试'); return; }
         await reload();
         return;
       }
@@ -398,18 +498,23 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
           {
             text: '额外打卡',
             onPress: async () => {
-              const geo = await reverseGeocode(pos.lat, pos.lng);
-              await createCheckin(supabase, {
-                user_id: userId,
-                plan_id: plan.id,
-                plan_location_id: null,
-                place_name: geo.name || '额外打卡',
-                address: geo.address || geo.name,
-                lat: pos.lat,
-                lng: pos.lng,
-                checkin_type: 'manual',
-              });
-              await reload();
+              try {
+                const geo = await reverseGeocode(pos.lat, pos.lng).catch(() => ({ name: '', address: '' }));
+                const { error } = await createCheckin(supabase, {
+                  user_id: userId,
+                  plan_id: plan.id,
+                  plan_location_id: null,
+                  place_name: geo.name || '额外打卡',
+                  address: geo.address || geo.name,
+                  lat: pos.lat,
+                  lng: pos.lng,
+                  checkin_type: 'manual',
+                });
+                if (error) { Alert.alert('打卡失败', error.message || '请稍后重试'); return; }
+                await reload();
+              } catch (e) {
+                Alert.alert('打卡失败', e instanceof Error ? e.message : '请稍后重试');
+              }
             },
           },
         ],
@@ -451,11 +556,27 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
       Alert.alert('还没全部打卡', '完成所有计划地点的打卡后再开启匹配吧 🌸');
       return;
     }
+    if (finishing) return;
     setFinishing(true);
-    await stopTracking();
-    const dbg = await triggerMatching(supabase, userId, today);
+    let dbg: Awaited<ReturnType<typeof triggerMatching>>;
+    try {
+      await stopTracking();
+      dbg = await triggerMatching(supabase, userId, today);
+    } catch (e) {
+      captureException(e, { tags: { source: 'finishDay' } });
+      Alert.alert('匹配失败', e instanceof Error ? e.message : '请稍后重试');
+      return;
+    } finally {
+      // 无论 stopTracking / triggerMatching 是否抛错，都要把转圈停掉
+      setFinishing(false);
+    }
+
+    // 匹配 RPC 报错：不要把按钮切成"查看共同足迹的人"——那会让用户以为匹配已经跑完
+    if (dbg.insertErrors.length > 0) {
+      Alert.alert('匹配失败', `${dbg.insertErrors[0]}\n\n请检查网络后再试一次。`);
+      return;
+    }
     setMatchingDone(true);
-    setFinishing(false);
 
     // 有新匹配。把"真新人"和"再次相遇"分开处理：
     //   - 真新人 trulyNew：弹 "It's a Match" 浪漫弹窗（保留原来的高调体验）
@@ -590,7 +711,10 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
         animationType="slide"
         onRequestClose={() => !photoSubmitting && setPhotoModalOpen(false)}
       >
-        <View style={styles.photoModalRoot}>
+        <KeyboardAvoidingView
+          style={styles.photoModalRoot}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
           <Pressable
             style={StyleSheet.absoluteFill}
             onPress={() => !photoSubmitting && setPhotoModalOpen(false)}
@@ -665,7 +789,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
               </Pressable>
             </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* 自动打卡弹出提示 */}
@@ -673,6 +797,11 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
         <View style={styles.toast}>
           <Text style={styles.toastText}>✅ 已自动打卡：{lastAutoName}</Text>
         </View>
+      )}
+      {!lastAutoName && pendingSyncFailed > 0 && (
+        <Pressable onPress={() => { consumeAndSync().catch(() => {}); }} style={[styles.toast, styles.toastWarn]}>
+          <Text style={styles.toastText}>⚠️ {pendingSyncFailed} 条打卡待同步 · 点击重试</Text>
+        </Pressable>
       )}
       {/* 顶部栏 */}
       <View style={styles.topBar}>
@@ -698,23 +827,7 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
 
       {/* 操作栏。匹配完成后追踪/手动打卡 disable + 变暗，拍照打卡隐藏。 */}
       <View style={styles.actionBar}>
-        {!tracking ? (
-          <Pressable
-            onPress={startTracking}
-            disabled={matchingDone}
-            style={({ pressed }) => [styles.primaryBtn, pressed && styles.pressed, matchingDone && styles.btnDimmed]}
-          >
-            <Text style={styles.primaryBtnText}>📍 开始自动追踪</Text>
-          </Pressable>
-        ) : (
-          <Pressable
-            onPress={stopTracking}
-            disabled={matchingDone}
-            style={({ pressed }) => [styles.outlineBtn, pressed && styles.pressed, matchingDone && styles.btnDimmed]}
-          >
-            <Text style={styles.outlineBtnText}>⏸ 暂停追踪</Text>
-          </Pressable>
-        )}
+        <Text style={{ color: C.muted }}>到达后手动打卡，不使用后台定位</Text>
         <Pressable
           onPress={manualCheckin}
           disabled={manualCheckinLoading || matchingDone}
@@ -845,16 +958,16 @@ export function TodayRouteScreen({ plan, userId, onBack, onGoMatches, onGoTodayD
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: C.bg },
+  root: { flex: 1, backgroundColor: "transparent" },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   topBar: { flexDirection: 'row', alignItems: 'center', padding: 16, paddingTop: 12, gap: 8 },
   backBtn: { paddingRight: 8, paddingVertical: 4 },
   backText: { fontSize: 16, fontWeight: '600', color: C.primary },
   title: { fontSize: 15, fontWeight: '700', color: C.text },
   dateText: { fontSize: 12, color: C.muted, marginTop: 2 },
-  mapWrap: { height: 220, marginHorizontal: 16, borderRadius: 16, overflow: 'hidden', backgroundColor: '#f0f0f0', marginBottom: 12 },
+  mapWrap: { height: 220, marginHorizontal: 16, borderRadius: 3, overflow: 'hidden', backgroundColor: "transparent", marginBottom: 12 },
   map: { flex: 1 },
-  mapPlaceholder: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#F8EAF1' },
+  mapPlaceholder: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: C.primaryLight },
   mapPlaceholderText: { fontSize: 12, color: C.muted, fontWeight: '600' },
   actionBar: { flexDirection: 'row', paddingHorizontal: 16, gap: 8, marginBottom: 12, flexWrap: 'wrap' },
   primaryBtn: { flex: 1, backgroundColor: C.primary, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
@@ -872,44 +985,45 @@ const styles = StyleSheet.create({
   list: { flex: 1, paddingHorizontal: 16 },
   listTitle: { fontSize: 13, fontWeight: '700', color: C.muted, marginBottom: 10 },
   locRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.card, borderRadius: 12, padding: 12, marginBottom: 8, borderWidth: 1, borderColor: C.border, gap: 10 },
-  locRowDone: { borderColor: '#86EFAC', backgroundColor: '#F0FDF4' },
-  locDot: { width: 28, height: 28, borderRadius: 14, backgroundColor: '#E5E7EB', alignItems: 'center', justifyContent: 'center' },
-  locDotDone: { backgroundColor: '#22C55E' },
+  locRowDone: { borderColor: C.successBorder, backgroundColor: C.successBg },
+  locDot: { width: 28, height: 28, borderRadius: 3, backgroundColor: C.border, alignItems: 'center', justifyContent: 'center' },
+  locDotDone: { backgroundColor: C.success },
   locDotText: { color: '#fff', fontSize: 12, fontWeight: '700' },
   locName: { fontSize: 14, fontWeight: '600', color: C.text },
-  locNameDone: { color: '#15803D' },
+  locNameDone: { color: C.successDark },
   locAddr: { fontSize: 12, color: C.muted, marginTop: 2 },
-  doneTag: { fontSize: 11, color: '#22C55E', fontWeight: '700', backgroundColor: '#DCFCE7', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
+  doneTag: { fontSize: 11, color: C.success, fontWeight: '700', backgroundColor: C.successBg, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
   rowActions: { alignItems: 'flex-end', gap: 6 },
-  deleteBtn: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: '#FCA5A5', backgroundColor: '#FEF2F2' },
-  deleteBtnText: { fontSize: 11, color: '#DC2626', fontWeight: '600' },
+  deleteBtn: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: C.dangerBorder, backgroundColor: C.dangerBg },
+  deleteBtnText: { fontSize: 11, color: C.danger, fontWeight: '600' },
   extraRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.card, borderRadius: 12, padding: 12, marginBottom: 8, borderWidth: 1, borderColor: C.border, gap: 10 },
   extraIcon: { fontSize: 18 },
-  checkinTime: { fontSize: 11, color: '#22C55E', marginTop: 2 },
-  toast: { position: 'absolute', top: 60, left: 16, right: 16, zIndex: 100, backgroundColor: '#22C55E', paddingVertical: 10, paddingHorizontal: 16, borderRadius: 12, alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.15, shadowRadius: 4, elevation: 5 },
+  checkinTime: { fontSize: 11, color: C.success, marginTop: 2 },
+  toast: { position: 'absolute', top: 60, left: 16, right: 16, zIndex: 100, backgroundColor: C.success, paddingVertical: 10, paddingHorizontal: 16, borderRadius: 12, alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.15, shadowRadius: 4, elevation: 5 },
+  toastWarn: { backgroundColor: C.danger },
   toastText: { color: '#fff', fontSize: 14, fontWeight: '700' },
   muted: { fontSize: 13, color: C.muted },
   pressed: { opacity: 0.85 },
 
   matchModalRoot: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', alignItems: 'center', justifyContent: 'center', padding: 24 },
-  matchModalCard: { backgroundColor: '#fff', borderRadius: 24, padding: 28, width: '100%', maxWidth: 360, alignItems: 'center', borderWidth: 2, borderColor: '#FBCFE8' },
+  matchModalCard: { backgroundColor: '#fff', borderRadius: 3, padding: 28, width: '100%', maxWidth: 360, alignItems: 'center', borderWidth: 2, borderColor: C.primaryLight },
   matchModalEmoji: { fontSize: 52, marginBottom: 8 },
   matchModalTitle: { fontSize: 26, fontWeight: '800', color: C.primary, letterSpacing: 0.5 },
   matchModalSub: { fontSize: 14, color: C.muted, marginTop: 8, textAlign: 'center' },
   matchAvatarsRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 22, marginBottom: 14 },
-  matchBigAvatar: { width: 76, height: 76, borderRadius: 38, borderWidth: 3, borderColor: '#FBCFE8' },
-  matchBigAvatarPh: { backgroundColor: '#FBCFE8', alignItems: 'center', justifyContent: 'center' },
+  matchBigAvatar: { width: 76, height: 76, borderRadius: 38, borderWidth: 3, borderColor: C.primaryLight },
+  matchBigAvatarPh: { backgroundColor: C.primaryLight, alignItems: 'center', justifyContent: 'center' },
   matchBigAvatarText: { fontSize: 32, fontWeight: '700', color: C.primary },
   matchHeart: { fontSize: 24 },
   matchModalExtra: { fontSize: 13, color: C.primary, marginBottom: 14 },
-  matchPrimaryBtn: { backgroundColor: C.primary, borderRadius: 14, paddingVertical: 14, paddingHorizontal: 32, marginTop: 8, alignSelf: 'stretch', alignItems: 'center' },
+  matchPrimaryBtn: { backgroundColor: C.primary, borderRadius: 3, paddingVertical: 14, paddingHorizontal: 32, marginTop: 8, alignSelf: 'stretch', alignItems: 'center' },
   matchPrimaryBtnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
   // ===== 一日总结分享卡按钮（列表底部）=====
   shareCardBtn: {
     marginTop: 18,
     marginBottom: 6,
     backgroundColor: C.primary,
-    borderRadius: 14,
+    borderRadius: 3,
     paddingVertical: 14,
     alignItems: 'center',
     shadowColor: C.primary,
@@ -920,7 +1034,7 @@ const styles = StyleSheet.create({
   },
   shareCardBtnText: { color: '#fff', fontSize: 15, fontWeight: '700' },
   // ===== 拍照打卡按钮 + Modal =====
-  photoBtn: { flex: 1, backgroundColor: '#0EA5E9', paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
+  photoBtn: { flex: 1, backgroundColor: C.primary, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
   photoBtnText: { color: '#fff', fontWeight: '700', fontSize: 13 },
   photoModalRoot: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
   photoModalCard: { backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, paddingBottom: 32 },
@@ -932,7 +1046,7 @@ const styles = StyleSheet.create({
   visLabel: { fontSize: 12, color: C.muted, fontWeight: '600', marginTop: 12, marginBottom: 6 },
   visRow: { flexDirection: 'row', gap: 8 },
   visChip: { flex: 1, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: C.border, backgroundColor: C.inputBg, alignItems: 'center' },
-  visChipActive: { borderColor: C.primary, backgroundColor: '#FFF0F6' },
+  visChipActive: { borderColor: C.primary, backgroundColor: C.primaryBg },
   visChipIcon: { fontSize: 18 },
   visChipIconActive: {},
   visChipLabel: { fontSize: 12, fontWeight: '700', color: C.text, marginTop: 4 },

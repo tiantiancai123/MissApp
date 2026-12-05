@@ -7,6 +7,7 @@ export type AuthedScreen =
   | 'my'
   | 'dayPlan'
   | 'footprints'
+  | 'myFootprints'
   | 'savedPlans'
   | 'planDetail'
   | 'todayRoute'
@@ -24,6 +25,8 @@ export type FootprintsProfileView = { id: string; hero: ProfileHeroPrefetch } | 
 
 export type AppNavigationState = {
   authedScreen: AuthedScreen;
+  /** 上一个主屏，用于各子页面的「返回」按钮，确保从哪进去从哪回来 */
+  prevScreen: AuthedScreen;
   totalUnread: number;
   pendingChatMatchId: string | null;
   matchesMode: MatchesMode;
@@ -31,6 +34,7 @@ export type AppNavigationState = {
   planDetailOrigin: PlanDetailOrigin;
   footprintsProfileView: FootprintsProfileView;
   footprintsOpenCompose: boolean;
+  footprintsDraft: string | null;
   savedPlans: SavedPlan[];
   activePlanId: string | null;
   activePlan: SavedPlan | null;

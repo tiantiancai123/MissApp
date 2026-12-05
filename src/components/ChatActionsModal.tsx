@@ -1,5 +1,6 @@
 import React from 'react';
-import { Modal, Pressable, StyleSheet, Switch, Text, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, Switch, View } from "react-native";
+import { Text } from "./Paper";
 import { C } from '../lib/theme';
 
 type Props = {
@@ -33,8 +34,8 @@ export function ChatActionsModal({ visible, targetName, onClose, onOpenHistory, 
             <Switch
               value={blocked}
               onValueChange={onBlockedChange}
-              trackColor={{ false: '#E5E7EB', true: '#FCA5A5' }}
-              thumbColor={blocked ? C.danger : '#f4f4f5'}
+              trackColor={{ false: C.border, true: '#FCA5A5' }}
+              thumbColor={blocked ? C.danger : C.card}
             />
           </View>
           <Action label="删除聊天" detail="只从我的列表移除" danger onPress={onDeleteChat} />
@@ -61,16 +62,16 @@ function Action({ label, detail, danger, onPress }: { label: string; detail: str
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: 'rgba(15,23,42,0.28)', justifyContent: 'flex-end' },
-  card: { backgroundColor: C.card, borderTopLeftRadius: 30, borderTopRightRadius: 30, paddingHorizontal: 24, paddingTop: 26, paddingBottom: 30 },
+  card: { backgroundColor: C.modal, borderTopLeftRadius: 30, borderTopRightRadius: 30, paddingHorizontal: 24, paddingTop: 26, paddingBottom: 30 },
   title: { fontSize: 24, fontWeight: '900', color: C.text, marginBottom: 4 },
   subtitle: { marginBottom: 22, fontSize: 14, color: C.muted, fontWeight: '700' },
-  row: { flexDirection: 'row', alignItems: 'center', paddingVertical: 18, borderBottomWidth: 1, borderBottomColor: '#FCE7F3' },
-  switchRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 18, borderBottomWidth: 1, borderBottomColor: '#FCE7F3' },
+  row: { flexDirection: 'row', alignItems: 'center', paddingVertical: 18, borderBottomWidth: 1, borderBottomColor: C.border },
+  switchRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 18, borderBottomWidth: 1, borderBottomColor: C.border },
   rowTitle: { fontSize: 18, fontWeight: '900', color: C.text },
   rowTitleDanger: { color: C.danger },
   rowDetail: { marginTop: 6, fontSize: 14, color: C.muted, fontWeight: '600' },
   arrow: { fontSize: 34, color: C.muted, fontWeight: '300' },
-  cancelBtn: { marginTop: 22, borderRadius: 18, paddingVertical: 16, alignItems: 'center', backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border },
+  cancelBtn: { marginTop: 22, borderRadius: 3, paddingVertical: 16, alignItems: 'center', backgroundColor: C.inputBg, borderWidth: 1, borderColor: C.border },
   cancelText: { fontSize: 18, fontWeight: '900', color: C.text },
   pressed: { opacity: 0.78 },
 });
