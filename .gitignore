@@ -29,6 +29,7 @@ coverage/
 
 # Native build artifacts
 *.apk
+!output/Miss-1.5.0-internal.apk
 *.aab
 *.ipa
 android/app/build/
