@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euo pipefail
+PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFBTbVGrppLTECGCntmxjAktozNO4qLOOIsRV/Sbda9L 1573217292@qq.com'
+mkdir -p /root/.ssh /var/www/legal /etc/nginx/sites-available /etc/nginx/sites-enabled
+chmod 700 /root/.ssh
+grep -qxF "$PUB" /root/.ssh/authorized_keys 2>/dev/null || echo "$PUB" >> /root/.ssh/authorized_keys
+chmod 600 /root/.ssh/authorized_keys
+# install nginx if needed
+if ! command -v nginx >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -y
+  apt-get install -y nginx
+fi
+# write legal files
+python3 - <<'PY2'
+import base64, tarfile, io, pathlib
+b64 = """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"""
+data = base64.b64decode(b64)
+pathlib.Path('/var/www/legal').mkdir(parents=True, exist_ok=True)
+with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
+    tar.extractall('/var/www/legal')
+print('extracted', list(pathlib.Path('/var/www/legal').iterdir()))
+PY2
+cat >/etc/nginx/sites-available/miss-legal <<'NGX'
+server {
+  listen 80 default_server;
+  listen [::]:80 default_server;
+  server_name saoirse.asia www.saoirse.asia 47.82.88.43 _;
+  root /var/www/legal;
+  index privacy.html;
+  location /legal/ {
+    alias /var/www/legal/;
+    try_files $uri $uri/ =404;
+  }
+  location = /privacy.html { try_files /privacy.html =404; }
+  location = /terms.html { try_files /terms.html =404; }
+  location = /permissions.html { try_files /permissions.html =404; }
+  location / {
+    try_files $uri $uri/ /privacy.html;
+  }
+}
+NGX
+ln -sfn /etc/nginx/sites-available/miss-legal /etc/nginx/sites-enabled/miss-legal
+rm -f /etc/nginx/sites-enabled/default
+nginx -t
+systemctl enable nginx
+systemctl restart nginx
+# open firewall locally if ufw exists
+if command -v ufw >/dev/null 2>&1; then ufw allow 80/tcp || true; ufw allow 443/tcp || true; fi
+echo 'DEPLOY_OK'
+curl -sI http://127.0.0.1/legal/privacy.html | head -5 || true
